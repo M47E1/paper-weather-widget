@@ -140,6 +140,16 @@ try {
     if ($null -eq $hourRes -or $hourRes.SlotKey -ne 'Hour+3h') { throw "Instant Hour+3h slot projection failed" }
     Write-Host "[PASS] Weather slot projection (Day0, Day1, Hour+3h) verified from memory cache"
 
+    $referenceTime = [DateTime]::Now
+    $clockRule = $wsType.GetMethod('BoundForecastReferenceTime', [System.Reflection.BindingFlags]'NonPublic,Static')
+    $nearbyTime = $referenceTime.AddHours(7)
+    if ($clockRule.Invoke($null, @($nearbyTime, $referenceTime)) -ne $nearbyTime -or
+        $clockRule.Invoke($null, @([DateTime]::MinValue, $referenceTime)) -ne $referenceTime -or
+        $clockRule.Invoke($null, @([DateTime]::MaxValue, $referenceTime)) -ne $referenceTime) {
+        throw "Forecast reference time is not restricted to a usable window"
+    }
+    Write-Host "[PASS] Forecast reference time accepts nearby provider times and rejects calendar boundaries"
+
     Write-Host "`n=== 3. Security Hardening Regression Suite ==="
 
     # [Medium #1] Bounded response read + cancel + oversize rejection

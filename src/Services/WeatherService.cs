@@ -312,8 +312,8 @@ namespace PaperWeatherWidget.Services
                 var bundle = ParseOpenMeteo(body, district);
                 if (bundle != null)
                 {
-                    lock (cacheLock) { cachedBundle = bundle; }
                     var snap = ProjectBundle(bundle, district, slotKey, false);
+                    lock (cacheLock) { cachedBundle = bundle; }
                     if (generation > 0) { SaveDiskSnapshot(snap, district); }
                     return new WeatherFetchResult { Success = true, Snapshot = snap };
                 }
@@ -344,8 +344,8 @@ namespace PaperWeatherWidget.Services
                 var bundle = ParseWttr(body, district);
                 if (bundle != null)
                 {
-                    lock (cacheLock) { cachedBundle = bundle; }
                     var snap = ProjectBundle(bundle, district, slotKey, false);
+                    lock (cacheLock) { cachedBundle = bundle; }
                     if (generation > 0) { SaveDiskSnapshot(snap, district); }
                     return new WeatherFetchResult { Success = true, Snapshot = snap };
                 }
@@ -590,7 +590,7 @@ namespace PaperWeatherWidget.Services
                 DateTime parsedBase;
                 if (DateTime.TryParse(GetString(current, "time"), CultureInfo.InvariantCulture, DateTimeStyles.None, out parsedBase))
                 {
-                    bundle.BaseTimeLocal = parsedBase;
+                    bundle.BaseTimeLocal = BoundForecastReferenceTime(parsedBase, bundle.BaseTimeLocal);
                 }
                 bundle.Current = new HourlyForecastItem
                 {
@@ -1044,6 +1044,13 @@ namespace PaperWeatherWidget.Services
             catch
             {
             }
+        }
+
+        private static DateTime BoundForecastReferenceTime(DateTime received, DateTime now)
+        {
+            // Provider timestamps are local to the requested region. Allow time-zone drift,
+            // but exclude dates that cannot reasonably anchor a current weather forecast.
+            return (received - now).Duration() <= TimeSpan.FromDays(2) ? received : now;
         }
 
         private static DateTime ResolveTargetTime(string slotKey, DateTime baseTime)
