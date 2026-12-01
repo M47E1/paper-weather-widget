@@ -109,7 +109,7 @@ namespace PaperWeatherWidget.UI
 
             iconHost.Child = WeatherIcons.CreateWeatherIcon(code, isDay, 32, true);
 
-            if (snap != null && snap.Temperature.HasValue)
+            if (snap != null && MainWindow.IsValidTemperature(snap.Temperature))
             {
                 tempBlock.Text = Math.Round(snap.Temperature.Value).ToString("0", CultureInfo.InvariantCulture) + "°";
             }

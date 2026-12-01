@@ -1,6 +1,8 @@
 #Requires -Version 5.1
 param(
-    [string]$Version = ''
+    [string]$Version = '',
+    [string]$OutputDir = '',
+    [switch]$EnableRenderShots
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,24 +38,27 @@ function Resolve-GacAssembly {
     throw "Required GAC assembly not found: $AssemblyName"
 }
 
-# 1. Compress ChinaRegionCatalog.json (1.34 MB) -> compact GZip TSV (~72 KB)
-$objDir = Join-Path $repoRoot 'obj'
-$distDir = Join-Path $repoRoot 'dist'
-New-Item -ItemType Directory -Path $objDir -Force | Out-Null
+$distDir = if ([string]::IsNullOrWhiteSpace($OutputDir)) {
+    Join-Path $repoRoot 'dist'
+} else {
+    [IO.Path]::GetFullPath($OutputDir)
+}
 New-Item -ItemType Directory -Path $distDir -Force | Out-Null
 
 $catalogJson = Join-Path $repoRoot 'data\ChinaRegionCatalog.json'
-$catalogGz = Join-Path $objDir 'ChinaRegions.tsv.gz'
-
 if (-not (Test-Path -LiteralPath $catalogJson -PathType Leaf)) {
     throw "Region catalog source not found: $catalogJson"
 }
 
-$needsCatalogRebuild = (-not (Test-Path -LiteralPath $catalogGz -PathType Leaf)) -or `
-    ((Get-Item -LiteralPath $catalogJson).LastWriteTimeUtc -gt (Get-Item -LiteralPath $catalogGz).LastWriteTimeUtc)
+# Build all intermediate artifacts inside a fresh, private per-run staging directory
+# so stale or tampered obj/ files can never enter the final binary.
+$stagingDir = Join-Path ([IO.Path]::GetTempPath()) ("pww-build-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $stagingDir -Force | Out-Null
 
-if ($needsCatalogRebuild) {
-    Write-Host "Compressing region catalog..."
+try {
+    # 1. Always rebuild ChinaRegions.tsv.gz fresh from tracked data\ChinaRegionCatalog.json
+    $catalogGz = Join-Path $stagingDir 'ChinaRegions.tsv.gz'
+    Write-Host "Compressing region catalog from tracked source..."
     $raw = Get-Content -LiteralPath $catalogJson -Raw -Encoding UTF8 | ConvertFrom-Json
     $sb = New-Object System.Text.StringBuilder
     foreach ($p in $raw.provinces) {
@@ -65,20 +70,19 @@ if ($needsCatalogRebuild) {
             }
         }
     }
-    $tsvBytes = [System.Text.Encoding]::UTF8.GetBytes($sb.ToString())
-    $fs = [System.IO.File]::Create($catalogGz)
+    $tsvBytes = (New-Object System.Text.UTF8Encoding($false)).GetBytes($sb.ToString())
+    $fs = New-Object System.IO.FileStream($catalogGz, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
     try {
         $gz = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionLevel]::Optimal)
         try { $gz.Write($tsvBytes, 0, $tsvBytes.Length) } finally { $gz.Dispose() }
     } finally {
         $fs.Dispose()
     }
-}
 
-# 2. Generate AssemblyInfo
-$asmInfoPath = Join-Path $objDir 'AssemblyInfo.g.cs'
-$fileVersion = "$Version.0"
-@"
+    # 2. Generate AssemblyInfo inside staging directory
+    $asmInfoPath = Join-Path $stagingDir 'AssemblyInfo.g.cs'
+    $fileVersion = "$Version.0"
+    @"
 using System.Reflection;
 [assembly: AssemblyTitle("Paper Weather Widget")]
 [assembly: AssemblyDescription("Lightweight native Windows WPF desktop weather widget.")]
@@ -88,53 +92,69 @@ using System.Reflection;
 [assembly: AssemblyInformationalVersion("$Version")]
 "@ | Set-Content -LiteralPath $asmInfoPath -Encoding UTF8
 
-# 3. Compile native single-EXE with optimizations
-$frameworkDir = Split-Path -Parent $csc
-$references = @(
-    (Join-Path $frameworkDir 'System.dll'),
-    (Join-Path $frameworkDir 'System.Core.dll'),
-    (Join-Path $frameworkDir 'System.Drawing.dll'),
-    (Join-Path $frameworkDir 'System.Windows.Forms.dll'),
-    (Resolve-GacAssembly 'PresentationFramework'),
-    (Resolve-GacAssembly 'PresentationCore'),
-    (Resolve-GacAssembly 'WindowsBase'),
-    (Resolve-GacAssembly 'System.Xaml'),
-    (Resolve-GacAssembly 'System.Web.Extensions')
-)
+    # 3. Compile native single-EXE with optimizations and High-Entropy ASLR
+    $frameworkDir = Split-Path -Parent $csc
+    $references = @(
+        (Join-Path $frameworkDir 'System.dll'),
+        (Join-Path $frameworkDir 'System.Core.dll'),
+        (Join-Path $frameworkDir 'System.Drawing.dll'),
+        (Join-Path $frameworkDir 'System.Windows.Forms.dll'),
+        (Resolve-GacAssembly 'PresentationFramework'),
+        (Resolve-GacAssembly 'PresentationCore'),
+        (Resolve-GacAssembly 'WindowsBase'),
+        (Resolve-GacAssembly 'System.Xaml'),
+        (Resolve-GacAssembly 'System.Web.Extensions')
+    )
 
-$sources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Filter '*.cs' -Recurse | Select-Object -ExpandProperty FullName)
-$sources += $asmInfoPath
+    $sources = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Filter '*.cs' -Recurse | Sort-Object FullName | Select-Object -ExpandProperty FullName)
+    $sources += $asmInfoPath
 
-$exeName = "PaperWeatherWidget-v$Version-win-x64.exe"
-$exePath = Join-Path $distDir $exeName
+    $exeName = "PaperWeatherWidget-v$Version-win-x64.exe"
+    $stagedExePath = Join-Path $stagingDir $exeName
+    $exePath = Join-Path $distDir $exeName
 
-$compilerArgs = @(
-    '/noconfig',
-    '/nologo',
-    '/optimize+',
-    '/utf8output',
-    '/target:winexe',
-    '/platform:x64',
-    "/out:$exePath",
-    "/resource:$catalogGz,PaperWeatherWidget.Resources.ChinaRegions.tsv.gz"
-)
+    $compilerArgs = @(
+        '/noconfig',
+        '/nologo',
+        '/optimize+',
+        '/utf8output',
+        '/highentropyva+',
+        '/target:winexe',
+        '/platform:x64',
+        "/out:$stagedExePath",
+        "/resource:$catalogGz,PaperWeatherWidget.Resources.ChinaRegions.tsv.gz"
+    )
+    if ($EnableRenderShots) {
+        $compilerArgs += '/define:ENABLE_RENDER_SHOTS'
+    }
 
-$iconPath = Join-Path $repoRoot 'assets\liquidmetal-sun.ico'
-if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
-    $compilerArgs += "/win32icon:$iconPath"
+    $iconPath = Join-Path $repoRoot 'assets\liquidmetal-sun.ico'
+    if (Test-Path -LiteralPath $iconPath -PathType Leaf) {
+        $compilerArgs += "/win32icon:$iconPath"
+    }
+
+    foreach ($ref in $references) { $compilerArgs += "/reference:$ref" }
+    $compilerArgs += $sources
+
+    & $csc @compilerArgs
+    if ($LASTEXITCODE -ne 0) {
+        throw "Compilation failed with exit code $LASTEXITCODE"
+    }
+    if (-not (Test-Path -LiteralPath $stagedExePath -PathType Leaf)) {
+        throw "Compiler exited 0 but staged EXE is missing: $stagedExePath"
+    }
+
+    Copy-Item -LiteralPath $stagedExePath -Destination $exePath -Force
+
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash.ToLowerInvariant()
+    Set-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt') -Value "$hash  $exeName" -Encoding ASCII
+
+    $sizeKb = [math]::Round((Get-Item -LiteralPath $exePath).Length / 1KB, 1)
+    Write-Host "Built: $exePath ($sizeKb KB)"
+    Write-Host "SHA256: $hash"
 }
-
-foreach ($ref in $references) { $compilerArgs += "/reference:$ref" }
-$compilerArgs += $sources
-
-& $csc @compilerArgs
-if ($LASTEXITCODE -ne 0) {
-    throw "Compilation failed with exit code $LASTEXITCODE"
+finally {
+    if (Test-Path -LiteralPath $stagingDir) {
+        Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
-
-$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $exePath).Hash.ToLowerInvariant()
-Set-Content -LiteralPath (Join-Path $distDir 'SHA256SUMS.txt') -Value "$hash  $exeName" -Encoding ASCII
-
-$sizeKb = [math]::Round((Get-Item -LiteralPath $exePath).Length / 1KB, 1)
-Write-Host "Built: $exePath ($sizeKb KB)"
-Write-Host "SHA256: $hash"

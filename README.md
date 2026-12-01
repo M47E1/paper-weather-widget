@@ -54,7 +54,7 @@
   - **紧凑卡片 + 按需展开 5 日温差预报**：默认 `348×332` 不挡桌面，指标条内带细腻竖向分隔线；一键展开查看其余指标（当前降雨、阵风、云量、气压）与带 **蓝→琥珀温差区间条** 的可点击 **未来 5 天预报**（自动适配数据源天数，零留白）。
   - **边缘天气胶囊 & 系统托盘**：收起后自动吸附屏幕左右边缘（`54×108`），直接显示天气图标与当前温度且支持上下拖动；配套系统托盘菜单、窗口置顶快捷键、开机自启与单实例防重开。
 - **🌐 双数据源容灾 + 离线快照 + 完整中英文**
-  - Open-Meteo 主数据源 + `wttr.in` 自动降级，内置“系统代理超时自动直连重试”与本地离线快照缓存；中英文一键切换，英文模式零中文残留。
+  - Open-Meteo 主数据源 + `wttr.in` 自动降级，严格遵循 Windows 系统代理策略（不静默绕过代理）、禁用跨源自动跳转、限制响应体大小与总时限，并保留本地离线快照缓存；中英文一键切换，英文模式零中文残留。
 
 ---
 
@@ -114,7 +114,7 @@ src/
 │   ├── RegionCatalogService.cs # 72.7 KB GZip 惰性加载 + 中英拼音毫秒检索 + 自动卸载
 │   ├── SettingsService.cs      # 原子 JSON 持久化 + 开机自启注册表管理
 │   ├── TrayService.cs          # 原生 Windows NotifyIcon 系统托盘
-│   └── WeatherService.cs       # 纯 C# 异步客户端（Open-Meteo + wttr.in + 代理直连容灾 + 离线缓存）
+│   └── WeatherService.cs       # 纯 C# 异步客户端（Open-Meteo + wttr.in + 遵循系统代理/禁跳转/限流防炸弹 + 离线缓存）
 └── UI/
     ├── ThemePalette.cs         # iOS Liquid Glass 折射描边、高光反光与三档通透天空渐变
     ├── GlassWindowHelper.cs    # Windows 11 DWM Acrylic 背景模糊、圆角、工作集整理
@@ -127,6 +127,6 @@ src/
 
 ## Data, Privacy & License / 数据、隐私与许可证
 
-- 天气数据直连 [Open-Meteo](https://open-meteo.com/)（主源）与 [wttr.in](https://wttr.in/)（备用源），仅发送所选区县的经纬度坐标，无需注册或 API Key。
-- 个人配置与离线缓存仅保存在本机 `%LOCALAPPDATA%\PaperWeatherWidget\`，不会上传或提交至代码仓库。
-- 基于 [MIT License](LICENSE) 开源。
+- 天气数据通过 HTTPS 访问 [Open-Meteo](https://open-meteo.com/)（`api.open-meteo.com`，主源）与 [wttr.in](https://wttr.in/)（`wttr.in`，备用源），默认遵循 Windows 系统代理策略（不会在配置代理时静默改走直连，代理不可用时降级展示本地缓存或离线提示），禁用自动重定向，仅发送当前所选区县的经纬度坐标，无需注册或 API Key。
+- 个人配置与离线缓存仅保存在本机当前用户的 `%LOCALAPPDATA%\PaperWeatherWidget\`，不会上传或提交至代码仓库。
+- 项目源码基于 [MIT License](LICENSE) 开源；`data/ChinaRegionCatalog.json` 来源于阿里云 DataV `areas_v3` 行政区划中心坐标，公开发布或再分发前请留意该第三方数据的使用许可。

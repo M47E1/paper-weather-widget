@@ -56,10 +56,12 @@ namespace PaperWeatherWidget.UI
                 {
                     opt.OverrideScene = args[++i];
                 }
+#if ENABLE_RENDER_SHOTS
                 else if (String.Equals(a, "--render-shots", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     opt.RenderShotsDir = args[++i];
                 }
+#endif
                 else if (String.Equals(a, "--hold-open-ms", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
                 {
                     int ms;
@@ -255,11 +257,13 @@ namespace PaperWeatherWidget.UI
 
         private void OnContentRendered(object sender, EventArgs e)
         {
+#if ENABLE_RENDER_SHOTS
             if (!String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir))
             {
                 RunOffscreenShotCapture(launchOptions.RenderShotsDir);
                 return;
             }
+#endif
 
             if (!launchOptions.DisableTray)
             {
@@ -1070,20 +1074,22 @@ namespace PaperWeatherWidget.UI
             {
                 Interval = TimeSpan.FromSeconds(Math.Max(60, settings.RefreshSeconds))
             };
-            autoRefreshTimer.Tick += delegate { TriggerWeatherRefresh(true); };
+            autoRefreshTimer.Tick += delegate { TriggerWeatherRefresh(true, true); };
             autoRefreshTimer.Start();
         }
 
         private void TriggerWeatherRefresh(bool forceNetwork)
         {
-            var myVersion = ++fetchVersion;
+            TriggerWeatherRefresh(forceNetwork, false);
+        }
+
+        private void TriggerWeatherRefresh(bool forceNetwork, bool isAutoRefresh)
+        {
             var district = currentDistrict;
             var slotKey = settings.ForecastSlotKey;
+            var myVersion = fetchVersion + 1;
 
-            syncState = currentSnapshot != null ? WeatherSyncState.Refreshing : WeatherSyncState.Loading;
-            RenderSyncBadge();
-
-            weatherService.FetchWeatherAsync(district, slotKey, forceNetwork, launchOptions.FixtureMode, delegate(WeatherFetchResult res)
+            var started = weatherService.FetchWeatherAsync(district, slotKey, forceNetwork, launchOptions.FixtureMode, isAutoRefresh, delegate(WeatherFetchResult res)
             {
                 Dispatcher.BeginInvoke(new Action(delegate
                 {
@@ -1101,6 +1107,15 @@ namespace PaperWeatherWidget.UI
                     UpdateTrayVisual();
                 }));
             });
+
+            if (!started)
+            {
+                return;
+            }
+
+            fetchVersion = myVersion;
+            syncState = currentSnapshot != null ? WeatherSyncState.Refreshing : WeatherSyncState.Loading;
+            RenderSyncBadge();
         }
 
         private void ResolveEffectiveVisualCode(out int? wmoCode, out int? isDay)
@@ -1373,7 +1388,7 @@ namespace PaperWeatherWidget.UI
                 return;
             }
 
-            tempBlock.Text = currentSnapshot.Temperature.HasValue
+            tempBlock.Text = IsValidTemperature(currentSnapshot.Temperature)
                 ? currentSnapshot.Temperature.Value.ToString("0.0", CultureInfo.InvariantCulture) + "°"
                 : "--°";
 
@@ -1383,11 +1398,12 @@ namespace PaperWeatherWidget.UI
                 effDay,
                 currentSnapshot.RawConditionFallback);
 
-            var feelsStr = currentSnapshot.FeelsLike.HasValue
+            var feelsStr = IsValidTemperature(currentSnapshot.FeelsLike)
                 ? LocalizationService.Ui(lang, "Feels") + " " + currentSnapshot.FeelsLike.Value.ToString("0.0", CultureInfo.InvariantCulture) + "°"
                 : LocalizationService.Ui(lang, "Feels") + " --°";
 
-            if (currentSnapshot.TempMin.HasValue && currentSnapshot.TempMax.HasValue)
+            if (IsValidTemperature(currentSnapshot.TempMin) && IsValidTemperature(currentSnapshot.TempMax)
+                && currentSnapshot.TempMin.Value <= currentSnapshot.TempMax.Value)
             {
                 feelsRangeBlock.Text = String.Format(
                     CultureInfo.InvariantCulture,
@@ -1478,10 +1494,15 @@ namespace PaperWeatherWidget.UI
             for (var i = 0; i < count; i++)
             {
                 var d = currentSnapshot.DailyForecast[i];
-                if (d.TempMin.HasValue && d.TempMin.Value < globalMin) { globalMin = d.TempMin.Value; }
-                if (d.TempMax.HasValue && d.TempMax.Value > globalMax) { globalMax = d.TempMax.Value; }
+                if (IsValidTemperature(d.TempMin) && IsValidTemperature(d.TempMax) && d.TempMin.Value <= d.TempMax.Value)
+                {
+                    if (d.TempMin.Value < globalMin) { globalMin = d.TempMin.Value; }
+                    if (d.TempMax.Value > globalMax) { globalMax = d.TempMax.Value; }
+                }
             }
-            var hasRange = globalMax > globalMin && globalMin < Double.MaxValue;
+            var hasRange = !Double.IsNaN(globalMin) && !Double.IsInfinity(globalMin)
+                && !Double.IsNaN(globalMax) && !Double.IsInfinity(globalMax)
+                && globalMax >= globalMin && globalMin < Double.MaxValue;
             var span = hasRange ? Math.Max(4.0, globalMax - globalMin) : 10.0;
 
             var rangeBarGrad = new LinearGradientBrush(
@@ -1544,14 +1565,15 @@ namespace PaperWeatherWidget.UI
                     CornerRadius = new CornerRadius(2),
                     Background = trackBrush
                 });
-                if (hasRange && item.TempMin.HasValue && item.TempMax.HasValue)
+                double leftFrac, widthFrac, rightFrac;
+                var validDayRange = IsValidTemperature(item.TempMin) && IsValidTemperature(item.TempMax)
+                    && item.TempMin.Value <= item.TempMax.Value;
+                if (hasRange && validDayRange && TryComputeTempBarFractions(item.TempMin, item.TempMax, globalMin, span, out leftFrac, out widthFrac, out rightFrac))
                 {
-                    var leftFrac = Math.Max(0.0, Math.Min(0.82, (item.TempMin.Value - globalMin) / span));
-                    var widthFrac = Math.Max(0.18, Math.Min(1.0 - leftFrac, (item.TempMax.Value - item.TempMin.Value) / span));
                     var barGrid = new Grid();
                     barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(leftFrac, GridUnitType.Star) });
                     barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(widthFrac, GridUnitType.Star) });
-                    barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(Math.Max(0.0, 1.0 - leftFrac - widthFrac), GridUnitType.Star) });
+                    barGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(rightFrac, GridUnitType.Star) });
                     var fill = new Border
                     {
                         CornerRadius = new CornerRadius(2),
@@ -1563,7 +1585,7 @@ namespace PaperWeatherWidget.UI
                 }
                 inner.Children.Add(barTrack);
 
-                var hiLo = (item.TempMin.HasValue && item.TempMax.HasValue)
+                var hiLo = validDayRange
                     ? String.Format(CultureInfo.InvariantCulture, "{0:0}°/{1:0}°", item.TempMin.Value, item.TempMax.Value)
                     : "--";
                 inner.Children.Add(new TextBlock
@@ -1715,6 +1737,7 @@ namespace PaperWeatherWidget.UI
             SaveCurrentPlacement();
             if (autoRefreshTimer != null) { autoRefreshTimer.Stop(); }
             if (memoryTrimTimer != null) { memoryTrimTimer.Stop(); }
+            if (weatherService != null) { weatherService.CancelActiveRequest(); }
             if (trayService != null)
             {
                 trayService.Dispose();
@@ -1722,7 +1745,8 @@ namespace PaperWeatherWidget.UI
             }
         }
 
-        // Deterministic 2x PNG snapshot capture across all v4.1.0 Apple Weather + Liquid Glass scenes
+#if ENABLE_RENDER_SHOTS
+        // Deterministic 2x PNG snapshot capture across all v4.1.0 Apple Weather + Liquid Glass scenes (dev build only)
         private void RunOffscreenShotCapture(string outDir)
         {
             try
@@ -1836,10 +1860,45 @@ namespace PaperWeatherWidget.UI
             rtb.Render(visual);
             var enc = new PngBitmapEncoder();
             enc.Frames.Add(BitmapFrame.Create(rtb));
-            using (var fs = File.Create(outPath))
+            using (var fs = new FileStream(outPath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 enc.Save(fs);
             }
+        }
+#endif
+
+        public static bool IsValidTemperature(double? value)
+        {
+            if (!value.HasValue) { return false; }
+            var v = value.Value;
+            return !Double.IsNaN(v) && !Double.IsInfinity(v) && v >= -100.0 && v <= 100.0;
+        }
+
+        public static bool TryComputeTempBarFractions(double? minTemp, double? maxTemp, double globalMin, double span, out double leftFrac, out double widthFrac, out double rightFrac)
+        {
+            leftFrac = 0.0;
+            widthFrac = 0.0;
+            rightFrac = 1.0;
+
+            if (!IsValidTemperature(minTemp) || !IsValidTemperature(maxTemp)) { return false; }
+            if (minTemp.Value > maxTemp.Value) { return false; }
+            if (Double.IsNaN(globalMin) || Double.IsInfinity(globalMin)) { return false; }
+            if (Double.IsNaN(span) || Double.IsInfinity(span) || span <= 0.0) { return false; }
+
+            var rawLeft = (minTemp.Value - globalMin) / span;
+            var rawWidth = (maxTemp.Value - minTemp.Value) / span;
+            if (Double.IsNaN(rawLeft) || Double.IsInfinity(rawLeft) || Double.IsNaN(rawWidth) || Double.IsInfinity(rawWidth))
+            {
+                return false;
+            }
+
+            leftFrac = Clamp(rawLeft, 0.0, 0.82);
+            widthFrac = Clamp(rawWidth, 0.18, 1.0 - leftFrac);
+            rightFrac = Math.Max(0.0, 1.0 - leftFrac - widthFrac);
+
+            return !Double.IsNaN(leftFrac) && !Double.IsInfinity(leftFrac) && leftFrac >= 0.0
+                && !Double.IsNaN(widthFrac) && !Double.IsInfinity(widthFrac) && widthFrac > 0.0
+                && !Double.IsNaN(rightFrac) && !Double.IsInfinity(rightFrac) && rightFrac >= 0.0;
         }
 
         private static bool IsOnVirtualScreen(double left, double top, double w, double h)
@@ -1855,25 +1914,31 @@ namespace PaperWeatherWidget.UI
 
         private static double Clamp(double val, double min, double max)
         {
+            if (Double.IsNaN(val) || Double.IsInfinity(val)) { return min; }
             if (max < min) { return min; }
             if (val < min) { return min; }
             if (val > max) { return max; }
             return val;
         }
 
+        private static bool IsFinite(double? v)
+        {
+            return v.HasValue && !Double.IsNaN(v.Value) && !Double.IsInfinity(v.Value);
+        }
+
         private static string FormatPercent(double? v)
         {
-            return v.HasValue ? v.Value.ToString("0", CultureInfo.InvariantCulture) + "%" : "--%";
+            return IsFinite(v) ? v.Value.ToString("0", CultureInfo.InvariantCulture) + "%" : "--%";
         }
 
         private static string FormatMm(double? v)
         {
-            return v.HasValue ? v.Value.ToString("0.0", CultureInfo.InvariantCulture) + " mm" : "-- mm";
+            return IsFinite(v) ? v.Value.ToString("0.0", CultureInfo.InvariantCulture) + " mm" : "-- mm";
         }
 
         private static string FormatUnit(double? v, string unit, int digits)
         {
-            return v.HasValue ? v.Value.ToString("F" + digits, CultureInfo.InvariantCulture) + unit : "--" + unit;
+            return IsFinite(v) ? v.Value.ToString("F" + digits, CultureInfo.InvariantCulture) + unit : "--" + unit;
         }
     }
 }

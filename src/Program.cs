@@ -1,4 +1,6 @@
 using System;
+using System.Security.AccessControl;
+using System.Security.Principal;
 using System.Threading;
 using System.Windows;
 using System.Windows.Interop;
@@ -9,7 +11,26 @@ namespace PaperWeatherWidget
 {
     internal static class Program
     {
-        private const string SingleInstanceMutexName = "Local\\PaperWeatherWidget_v4_SingleInstance";
+        private const string SingleInstanceMutexPrefix = "Local\\PaperWeatherWidget_v4_SingleInstance_";
+
+        internal static string BuildSingleInstanceMutexName()
+        {
+            var sid = "default";
+            try
+            {
+                using (var identity = WindowsIdentity.GetCurrent())
+                {
+                    if (identity != null && identity.User != null && !String.IsNullOrWhiteSpace(identity.User.Value))
+                    {
+                        sid = identity.User.Value;
+                    }
+                }
+            }
+            catch
+            {
+            }
+            return SingleInstanceMutexPrefix + sid;
+        }
 
         [STAThread]
         private static void Main(string[] args)
@@ -19,22 +40,60 @@ namespace PaperWeatherWidget
             RenderOptions.ProcessRenderMode = RenderMode.SoftwareOnly;
 
             var options = LaunchOptions.Parse(args);
+#if ENABLE_RENDER_SHOTS
             var useMutex = String.IsNullOrWhiteSpace(options.RenderShotsDir) && options.HoldOpenMs <= 0;
+#else
+            var useMutex = options.HoldOpenMs <= 0;
+#endif
 
             Mutex mutex = null;
-            if (useMutex)
-            {
-                bool createdNew;
-                mutex = new Mutex(true, SingleInstanceMutexName, out createdNew);
-                if (!createdNew)
-                {
-                    mutex.Dispose();
-                    return;
-                }
-            }
-
             try
             {
+                if (useMutex)
+                {
+                    var mutexName = BuildSingleInstanceMutexName();
+                    var createdNew = false;
+                    try
+                    {
+                        MutexSecurity security = null;
+                        try
+                        {
+                            using (var identity = WindowsIdentity.GetCurrent())
+                            {
+                                if (identity != null && identity.User != null)
+                                {
+                                    security = new MutexSecurity();
+                                    security.AddAccessRule(new MutexAccessRule(identity.User, MutexRights.FullControl, AccessControlType.Allow));
+                                }
+                            }
+                        }
+                        catch
+                        {
+                            security = null;
+                        }
+
+                        mutex = security != null
+                            ? new Mutex(true, mutexName, out createdNew, security)
+                            : new Mutex(true, mutexName, out createdNew);
+
+                        if (!createdNew)
+                        {
+                            mutex.Dispose();
+                            mutex = null;
+                            return;
+                        }
+                    }
+                    catch (UnauthorizedAccessException)
+                    {
+                        MessageBox.Show(
+                            "Paper Weather Widget cannot acquire its single-instance lock because access to the local lock object was denied.",
+                            "Paper Weather Widget",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                        return;
+                    }
+                }
+
                 var app = new Application
                 {
                     ShutdownMode = ShutdownMode.OnMainWindowClose

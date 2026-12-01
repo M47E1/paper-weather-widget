@@ -36,18 +36,23 @@ namespace PaperWeatherWidget.UI
         }
 
         [DllImport("dwmapi.dll", PreserveSig = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
 
         [DllImport("dwmapi.dll", PreserveSig = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attribute, ref int value, int size);
 
-        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtr", SetLastError = true)]
+        [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern IntPtr GetWindowLongPtr(IntPtr hWnd, int nIndex);
 
-        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr", SetLastError = true)]
+        [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern IntPtr SetWindowLongPtr(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
         [DllImport("psapi.dll", SetLastError = true)]
+        [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
         private static extern bool EmptyWorkingSet(IntPtr hProcess);
 
         private static bool? cachedWin11Support;
@@ -91,7 +96,7 @@ namespace PaperWeatherWidget.UI
 
                 // Hide from Alt+Tab like a proper desktop widget
                 var exStyle = GetWindowLongPtr(hwnd, GwlExStyle).ToInt64();
-                if ((exStyle & WsExToolWindow) == 0)
+                if ((exStyle != 0 || Marshal.GetLastWin32Error() == 0) && (exStyle & WsExToolWindow) == 0)
                 {
                     SetWindowLongPtr(hwnd, GwlExStyle, new IntPtr(exStyle | WsExToolWindow));
                 }
@@ -133,7 +138,10 @@ namespace PaperWeatherWidget.UI
             try
             {
                 GC.Collect(GC.MaxGeneration, GCCollectionMode.Optimized, false);
-                EmptyWorkingSet(Process.GetCurrentProcess().Handle);
+                using (var currentProc = Process.GetCurrentProcess())
+                {
+                    EmptyWorkingSet(currentProc.Handle);
+                }
             }
             catch
             {

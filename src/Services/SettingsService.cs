@@ -15,36 +15,104 @@ namespace PaperWeatherWidget.Services
     {
         private const string StartupRegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "PaperWeatherWidget";
+        public const int MaxLocalJsonBytes = 512 * 1024;
 
-        private readonly JavaScriptSerializer serializer = new JavaScriptSerializer();
+        private readonly JavaScriptSerializer serializer = CreateSafeSerializer();
+
+        private static JavaScriptSerializer CreateSafeSerializer()
+        {
+            var s = new JavaScriptSerializer();
+            s.MaxJsonLength = MaxLocalJsonBytes;
+            s.RecursionLimit = 32;
+            return s;
+        }
 
         public static string GetDataRoot()
         {
-            var localAppData = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            var localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
             if (String.IsNullOrWhiteSpace(localAppData))
             {
-                localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                var envDir = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+                if (!String.IsNullOrWhiteSpace(envDir) && Path.IsPathRooted(envDir))
+                {
+                    localAppData = envDir;
+                }
             }
             if (String.IsNullOrWhiteSpace(localAppData))
             {
-                localAppData = Path.GetTempPath();
+                return String.Empty;
             }
             return Path.Combine(localAppData, "PaperWeatherWidget");
         }
 
         public static string GetSettingsPath()
         {
-            return Path.Combine(GetDataRoot(), "LonghuaWeatherWidget.settings.json");
+            var root = GetDataRoot();
+            return String.IsNullOrWhiteSpace(root) ? String.Empty : Path.Combine(root, "LonghuaWeatherWidget.settings.json");
         }
 
         public static string GetPlacementPath()
         {
-            return Path.Combine(GetDataRoot(), "launcher-settings.json");
+            var root = GetDataRoot();
+            return String.IsNullOrWhiteSpace(root) ? String.Empty : Path.Combine(root, "launcher-settings.json");
         }
 
         public static string GetSnapshotPath()
         {
-            return Path.Combine(GetDataRoot(), "weather-snapshot.json");
+            var root = GetDataRoot();
+            return String.IsNullOrWhiteSpace(root) ? String.Empty : Path.Combine(root, "weather-snapshot.json");
+        }
+
+        public static bool IsReparsePointPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return false; }
+            try
+            {
+                if (File.Exists(path) || Directory.Exists(path))
+                {
+                    return (File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0;
+                }
+            }
+            catch
+            {
+                return true;
+            }
+            return false;
+        }
+
+        public static string TryReadBoundedText(string path, int maxBytes)
+        {
+            if (String.IsNullOrWhiteSpace(path) || maxBytes <= 0) { return null; }
+            try
+            {
+                var dir = Path.GetDirectoryName(path);
+                if (IsReparsePointPath(dir) || IsReparsePointPath(path))
+                {
+                    return null;
+                }
+                if (!File.Exists(path)) { return null; }
+                var info = new FileInfo(path);
+                if (info.Length <= 0 || info.Length > maxBytes) { return null; }
+
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
+                using (var ms = new MemoryStream((int)Math.Min(info.Length, maxBytes)))
+                {
+                    var buf = new byte[8192];
+                    int total = 0;
+                    int read;
+                    while ((read = fs.Read(buf, 0, buf.Length)) > 0)
+                    {
+                        total += read;
+                        if (total > maxBytes) { return null; }
+                        ms.Write(buf, 0, read);
+                    }
+                    return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+                }
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         public AppSettings Load()
@@ -52,10 +120,9 @@ namespace PaperWeatherWidget.Services
             var settings = new AppSettings();
             try
             {
-                var path = GetSettingsPath();
-                if (File.Exists(path))
+                var text = TryReadBoundedText(GetSettingsPath(), MaxLocalJsonBytes);
+                if (!String.IsNullOrWhiteSpace(text))
                 {
-                    var text = File.ReadAllText(path, Encoding.UTF8);
                     var dict = serializer.DeserializeObject(text) as Dictionary<string, object>;
                     if (dict != null)
                     {
@@ -97,8 +164,14 @@ namespace PaperWeatherWidget.Services
                             settings.CachedCityEn = GetString(dict, "CachedCityEn");
                             settings.CachedDistrictZh = GetString(dict, "CachedDistrictZh");
                             settings.CachedDistrictEn = GetString(dict, "CachedDistrictEn");
-                            settings.CachedLat = GetDouble(dict, "CachedLat");
-                            settings.CachedLon = GetDouble(dict, "CachedLon");
+                            var lat = GetDouble(dict, "CachedLat");
+                            var lon = GetDouble(dict, "CachedLon");
+                            if (lat.HasValue && lat.Value >= -90.0 && lat.Value <= 90.0
+                                && lon.HasValue && lon.Value >= -180.0 && lon.Value <= 180.0)
+                            {
+                                settings.CachedLat = lat;
+                                settings.CachedLon = lon;
+                            }
                         }
 
                         var refresh = GetInt(dict, "RefreshSeconds");
@@ -127,10 +200,9 @@ namespace PaperWeatherWidget.Services
 
             try
             {
-                var placePath = GetPlacementPath();
-                if (File.Exists(placePath))
+                var text = TryReadBoundedText(GetPlacementPath(), MaxLocalJsonBytes);
+                if (!String.IsNullOrWhiteSpace(text))
                 {
-                    var text = File.ReadAllText(placePath, Encoding.UTF8);
                     var dict = serializer.DeserializeObject(text) as Dictionary<string, object>;
                     if (dict != null)
                     {
@@ -207,6 +279,63 @@ namespace PaperWeatherWidget.Services
             }
         }
 
+        public static bool IsStartupCommandMatch(string registryValue, string executablePath)
+        {
+            var regExe = ExtractSingleCommandExecutable(registryValue);
+            var curExe = NormalizeFullPath(executablePath);
+            return !String.IsNullOrWhiteSpace(regExe)
+                && !String.IsNullOrWhiteSpace(curExe)
+                && String.Equals(regExe, curExe, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public static bool IsOwnedByPaperWeather(string registryValue, string executablePath)
+        {
+            if (IsStartupCommandMatch(registryValue, executablePath)) { return true; }
+            var regExe = ExtractSingleCommandExecutable(registryValue);
+            if (String.IsNullOrWhiteSpace(regExe)) { return false; }
+            var fileName = Path.GetFileName(regExe);
+            return !String.IsNullOrWhiteSpace(fileName)
+                && fileName.StartsWith("PaperWeatherWidget", StringComparison.OrdinalIgnoreCase)
+                && fileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ExtractSingleCommandExecutable(string command)
+        {
+            if (String.IsNullOrWhiteSpace(command)) { return String.Empty; }
+            var trimmed = command.Trim();
+            string rawPath;
+            if (trimmed.StartsWith("\"", StringComparison.Ordinal))
+            {
+                var endQuote = trimmed.IndexOf('"', 1);
+                if (endQuote <= 1 || endQuote != trimmed.Length - 1)
+                {
+                    return String.Empty;
+                }
+                rawPath = trimmed.Substring(1, endQuote - 1);
+            }
+            else
+            {
+                if (trimmed.IndexOf('"') >= 0) { return String.Empty; }
+                rawPath = trimmed;
+            }
+            return NormalizeFullPath(rawPath);
+        }
+
+        private static string NormalizeFullPath(string path)
+        {
+            if (String.IsNullOrWhiteSpace(path)) { return String.Empty; }
+            try
+            {
+                var trimmed = path.Trim();
+                if (!Path.IsPathRooted(trimmed)) { return String.Empty; }
+                return Path.GetFullPath(trimmed);
+            }
+            catch
+            {
+                return String.Empty;
+            }
+        }
+
         public static bool IsStartupEnabled()
         {
             try
@@ -216,9 +345,7 @@ namespace PaperWeatherWidget.Services
                     if (key == null) { return false; }
                     var val = Convert.ToString(key.GetValue(StartupValueName), CultureInfo.InvariantCulture);
                     var exePath = GetExecutablePath();
-                    return !String.IsNullOrWhiteSpace(val)
-                        && !String.IsNullOrWhiteSpace(exePath)
-                        && val.IndexOf(exePath, StringComparison.OrdinalIgnoreCase) >= 0;
+                    return IsStartupCommandMatch(val, exePath);
                 }
             }
             catch
@@ -231,18 +358,30 @@ namespace PaperWeatherWidget.Services
         {
             try
             {
+                var exePath = NormalizeFullPath(GetExecutablePath());
+                if (String.IsNullOrWhiteSpace(exePath)) { return false; }
+
                 using (var key = enabled
                     ? Registry.CurrentUser.CreateSubKey(StartupRegistryPath)
                     : Registry.CurrentUser.OpenSubKey(StartupRegistryPath, true))
                 {
                     if (key == null) { return false; }
+                    var existing = Convert.ToString(key.GetValue(StartupValueName), CultureInfo.InvariantCulture);
+                    if (!String.IsNullOrWhiteSpace(existing) && !IsOwnedByPaperWeather(existing, exePath))
+                    {
+                        // Preserve unrelated Run entries owned by another program under the same value name.
+                        return false;
+                    }
                     if (enabled)
                     {
-                        key.SetValue(StartupValueName, "\"" + GetExecutablePath() + "\"");
+                        key.SetValue(StartupValueName, "\"" + exePath + "\"", RegistryValueKind.String);
                     }
                     else
                     {
-                        key.DeleteValue(StartupValueName, false);
+                        if (!String.IsNullOrWhiteSpace(existing))
+                        {
+                            key.DeleteValue(StartupValueName, false);
+                        }
                     }
                     return true;
                 }
@@ -255,26 +394,63 @@ namespace PaperWeatherWidget.Services
 
         private static string GetExecutablePath()
         {
-            try { return Process.GetCurrentProcess().MainModule.FileName; }
-            catch { return Assembly.GetEntryAssembly().Location; }
+            try
+            {
+                using (var proc = Process.GetCurrentProcess())
+                {
+                    return proc.MainModule.FileName;
+                }
+            }
+            catch
+            {
+                var entry = Assembly.GetEntryAssembly();
+                return entry != null ? entry.Location : String.Empty;
+            }
         }
 
         public static void WriteTextAtomic(string path, string content)
         {
+            if (String.IsNullOrWhiteSpace(path)) { return; }
             var dir = Path.GetDirectoryName(path);
             if (!String.IsNullOrWhiteSpace(dir))
             {
+                if (IsReparsePointPath(dir))
+                {
+                    throw new IOException("Refusing to write to reparse-point directory.");
+                }
                 Directory.CreateDirectory(dir);
+                if (IsReparsePointPath(dir))
+                {
+                    throw new IOException("Refusing to write to reparse-point directory.");
+                }
             }
+            if (IsReparsePointPath(path))
+            {
+                throw new IOException("Refusing to overwrite reparse-point file.");
+            }
+
             var tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            File.WriteAllText(tmp, content, new UTF8Encoding(false));
-            if (File.Exists(path))
+            var bytes = new UTF8Encoding(false).GetBytes(content ?? String.Empty);
+            try
             {
-                File.Replace(tmp, path, null);
+                using (var fs = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    fs.Write(bytes, 0, bytes.Length);
+                    fs.Flush(true);
+                }
+                if (File.Exists(path))
+                {
+                    File.Replace(tmp, path, null);
+                }
+                else
+                {
+                    File.Move(tmp, path);
+                }
             }
-            else
+            catch
             {
-                File.Move(tmp, path);
+                try { if (File.Exists(tmp)) { File.Delete(tmp); } } catch { }
+                throw;
             }
         }
 
@@ -332,7 +508,16 @@ namespace PaperWeatherWidget.Services
         {
             object v;
             if (d == null || !d.TryGetValue(key, out v) || v == null) { return null; }
-            try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { return null; }
+            try
+            {
+                var parsed = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                if (Double.IsNaN(parsed) || Double.IsInfinity(parsed)) { return null; }
+                return parsed;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static bool? GetBool(Dictionary<string, object> d, string key)

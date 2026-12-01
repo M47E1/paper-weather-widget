@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Net;
@@ -22,13 +23,18 @@ namespace PaperWeatherWidget.Services
     /// Native C# weather engine:
     /// - Primary: Open-Meteo (GZip-only to avoid .NET 4.8 zlib-deflate bug, lean 48h hourly + 14d daily payload).
     /// - Fallback: wttr.in (with full per-day weatherCode, 3-hourly forecast slots, WindGustKmph, and near-term rain).
-    /// - Instant in-memory slot projection (Day0..Day13 + Hour+1h/+3h/+6h/+12h/+24h) and offline snapshot cache.
+    /// - Respects Windows system proxy policy, rejects redirects, enforces strict response byte/time limits, and sanitizes parsed metrics.
     /// </summary>
     public sealed class WeatherService
     {
-        private const int RequestTimeoutMs = 9000;
+        public const int MaxResponseBytes = 2 * 1024 * 1024;
+        public const int MaxDiskSnapshotBytes = 512 * 1024;
+        private const int RequestTimeoutMs = 10000;
+        private const int TotalRequestDeadlineMs = 16000;
         private const int SnapshotStaleHours = 24;
         private const int RawCacheMaxAgeMinutes = 25;
+        private const int MaxHourlyItems = 256;
+        private const int MaxDailyItems = 30;
 
         private const string OpenMeteoCurrentFields =
             "temperature_2m,relative_humidity_2m,apparent_temperature,is_day,precipitation,rain,showers,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_gusts_10m";
@@ -38,7 +44,12 @@ namespace PaperWeatherWidget.Services
             "weather_code,temperature_2m_max,temperature_2m_min,apparent_temperature_max,apparent_temperature_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max,wind_gusts_10m_max";
 
         private readonly object cacheLock = new object();
+        private readonly object requestLock = new object();
         private RawForecastBundle cachedBundle;
+        private HttpWebRequest activeRequest;
+        private int activeRequestGeneration;
+        private string activeRequestLocationKey;
+        private bool activeRequestRunning;
 
         static WeatherService()
         {
@@ -90,10 +101,13 @@ namespace PaperWeatherWidget.Services
             try
             {
                 var path = SettingsService.GetSnapshotPath();
-                if (!File.Exists(path)) { return null; }
+                var text = SettingsService.TryReadBoundedText(path, MaxDiskSnapshotBytes);
+                if (String.IsNullOrWhiteSpace(text)) { return null; }
 
                 var serializer = new JavaScriptSerializer();
-                var env = serializer.DeserializeObject(File.ReadAllText(path, Encoding.UTF8)) as Dictionary<string, object>;
+                serializer.MaxJsonLength = MaxDiskSnapshotBytes;
+                serializer.RecursionLimit = 32;
+                var env = serializer.DeserializeObject(text) as Dictionary<string, object>;
                 if (env == null) { return null; }
                 if ((GetInt(env, "schema") ?? 0) != 1) { return null; }
 
@@ -131,23 +145,24 @@ namespace PaperWeatherWidget.Services
                     WeatherCode = GetInt(payload, "weather_code"),
                     IsDay = GetInt(payload, "is_day"),
                     RawConditionFallback = GetString(payload, "condition"),
-                    Temperature = GetDouble(payload, "temp"),
-                    FeelsLike = GetDouble(payload, "feels_like"),
-                    TempMax = GetDouble(payload, "temp_max"),
-                    TempMin = GetDouble(payload, "temp_min"),
-                    RainNow = GetDouble(payload, "rain"),
-                    TodayRain = GetDouble(payload, "today_rain"),
-                    RainProbability = GetDouble(payload, "rain_probability"),
-                    Humidity = GetDouble(payload, "humidity"),
-                    Cloud = GetDouble(payload, "cloud"),
-                    Pressure = GetDouble(payload, "pressure"),
-                    Wind = GetDouble(payload, "wind"),
-                    Gust = GetDouble(payload, "gust"),
+                    Temperature = SanitizeTemperature(GetDouble(payload, "temp")),
+                    FeelsLike = SanitizeTemperature(GetDouble(payload, "feels_like")),
+                    TempMax = SanitizeTemperature(GetDouble(payload, "temp_max")),
+                    TempMin = SanitizeTemperature(GetDouble(payload, "temp_min")),
+                    RainNow = SanitizeNonNegative(GetDouble(payload, "rain"), 2000.0),
+                    TodayRain = SanitizeNonNegative(GetDouble(payload, "today_rain"), 5000.0),
+                    RainProbability = SanitizeNonNegative(GetDouble(payload, "rain_probability"), 100.0),
+                    Humidity = SanitizeNonNegative(GetDouble(payload, "humidity"), 100.0),
+                    Cloud = SanitizeNonNegative(GetDouble(payload, "cloud"), 100.0),
+                    Pressure = SanitizeNonNegative(GetDouble(payload, "pressure"), 1200.0),
+                    Wind = SanitizeNonNegative(GetDouble(payload, "wind"), 500.0),
+                    Gust = SanitizeNonNegative(GetDouble(payload, "gust"), 600.0),
                     NearTermKey = InferNearTermKey(GetString(payload, "near_term_key"), GetString(payload, "near_term"))
                 };
 
                 var dailyArr = GetArray(payload, "daily_preview");
-                for (var i = 0; i < dailyArr.Length; i++)
+                var dailyCap = Math.Min(dailyArr.Length, MaxDailyItems);
+                for (var i = 0; i < dailyCap; i++)
                 {
                     var dDict = dailyArr[i] as Dictionary<string, object>;
                     if (dDict == null) { continue; }
@@ -160,8 +175,8 @@ namespace PaperWeatherWidget.Services
                     {
                         Date = dt,
                         WeatherCode = GetInt(dDict, "code"),
-                        TempMax = GetDouble(dDict, "max"),
-                        TempMin = GetDouble(dDict, "min"),
+                        TempMax = SanitizeTemperature(GetDouble(dDict, "max")),
+                        TempMin = SanitizeTemperature(GetDouble(dDict, "min")),
                         PrecipProbMax = GetInt(dDict, "prob"),
                         SlotKey = "Day" + i.ToString(CultureInfo.InvariantCulture)
                     });
@@ -175,19 +190,88 @@ namespace PaperWeatherWidget.Services
             }
         }
 
+        public void CancelActiveRequest()
+        {
+            HttpWebRequest reqToAbort;
+            lock (requestLock)
+            {
+                activeRequestGeneration++;
+                reqToAbort = activeRequest;
+                activeRequest = null;
+                activeRequestRunning = false;
+                activeRequestLocationKey = null;
+            }
+            AbortQuietly(reqToAbort);
+        }
+
         public void FetchWeatherAsync(DistrictItem district, string slotKey, bool forceNetwork, bool useFixture, Action<WeatherFetchResult> onCompleted)
         {
+            FetchWeatherAsync(district, slotKey, forceNetwork, useFixture, false, onCompleted);
+        }
+
+        public bool FetchWeatherAsync(DistrictItem district, string slotKey, bool forceNetwork, bool useFixture, bool isAutoRefresh, Action<WeatherFetchResult> onCompleted)
+        {
+            if (district == null)
+            {
+                district = RegionCatalogService.CreateDefaultFallback();
+            }
+            var locKey = district.LocationKey ?? String.Empty;
+            int myGeneration;
+            HttpWebRequest prevRequest = null;
+
+            lock (requestLock)
+            {
+                // Avoid stacking duplicate background fetches when an auto-refresh for the same location is already in flight.
+                if (isAutoRefresh && activeRequestRunning && String.Equals(activeRequestLocationKey, locKey, StringComparison.OrdinalIgnoreCase))
+                {
+                    return false;
+                }
+                myGeneration = ++activeRequestGeneration;
+                prevRequest = activeRequest;
+                activeRequest = null;
+                activeRequestLocationKey = locKey;
+                activeRequestRunning = true;
+            }
+
+            AbortQuietly(prevRequest);
+
             ThreadPool.QueueUserWorkItem(delegate
             {
-                var result = FetchWeatherSync(district, slotKey, forceNetwork, useFixture);
-                if (onCompleted != null)
+                WeatherFetchResult result = null;
+                try
+                {
+                    result = FetchWeatherSyncCore(district, slotKey, forceNetwork, useFixture, myGeneration);
+                }
+                catch (Exception ex)
+                {
+                    result = new WeatherFetchResult { Success = false, ErrorMessage = ex.Message };
+                }
+                finally
+                {
+                    lock (requestLock)
+                    {
+                        if (activeRequestGeneration == myGeneration)
+                        {
+                            activeRequest = null;
+                            activeRequestRunning = false;
+                        }
+                    }
+                }
+
+                if (onCompleted != null && !IsGenerationStale(myGeneration))
                 {
                     onCompleted(result);
                 }
             });
+            return true;
         }
 
         public WeatherFetchResult FetchWeatherSync(DistrictItem district, string slotKey, bool forceNetwork, bool useFixture)
+        {
+            return FetchWeatherSyncCore(district, slotKey, forceNetwork, useFixture, 0);
+        }
+
+        private WeatherFetchResult FetchWeatherSyncCore(DistrictItem district, string slotKey, bool forceNetwork, bool useFixture, int generation)
         {
             if (district == null)
             {
@@ -215,11 +299,16 @@ namespace PaperWeatherWidget.Services
                 }
             }
 
+            if (generation > 0 && IsGenerationStale(generation))
+            {
+                return new WeatherFetchResult { Success = false, ErrorMessage = "Cancelled" };
+            }
+
             string openMeteoError = null;
             try
             {
                 var url = BuildOpenMeteoUrl(district.Lat, district.Lon);
-                var body = HttpGetString(url);
+                var body = HttpGetString(url, generation);
                 var bundle = ParseOpenMeteo(body, district);
                 if (bundle != null)
                 {
@@ -229,9 +318,18 @@ namespace PaperWeatherWidget.Services
                     return new WeatherFetchResult { Success = true, Snapshot = snap };
                 }
             }
+            catch (OperationCanceledException)
+            {
+                return new WeatherFetchResult { Success = false, ErrorMessage = "Cancelled" };
+            }
             catch (Exception ex)
             {
                 openMeteoError = ex.Message;
+            }
+
+            if (generation > 0 && IsGenerationStale(generation))
+            {
+                return new WeatherFetchResult { Success = false, ErrorMessage = "Cancelled" };
             }
 
             // Fallback: wttr.in
@@ -242,7 +340,7 @@ namespace PaperWeatherWidget.Services
                     "https://wttr.in/{0},{1}?format=j1",
                     district.Lat.ToString("0.######", CultureInfo.InvariantCulture),
                     district.Lon.ToString("0.######", CultureInfo.InvariantCulture));
-                var body = HttpGetString(wttrUrl);
+                var body = HttpGetString(wttrUrl, generation);
                 var bundle = ParseWttr(body, district);
                 if (bundle != null)
                 {
@@ -251,6 +349,10 @@ namespace PaperWeatherWidget.Services
                     SaveDiskSnapshot(snap, district);
                     return new WeatherFetchResult { Success = true, Snapshot = snap };
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                return new WeatherFetchResult { Success = false, ErrorMessage = "Cancelled" };
             }
             catch (Exception ex)
             {
@@ -270,7 +372,7 @@ namespace PaperWeatherWidget.Services
 
         private static string BuildOpenMeteoUrl(double lat, double lon)
         {
-            // Lean 48h hourly + 14d daily (~6 KB total, responds in ~1-2s with full 5-14 day forecasts!)
+            // Lean 48h hourly + 14d daily (~6 KB total, responds fast with full 5-14 day forecasts)
             return String.Format(
                 CultureInfo.InvariantCulture,
                 "https://api.open-meteo.com/v1/forecast?latitude={0}&longitude={1}&current={2}&hourly={3}&daily={4}&timezone=auto&forecast_days=14&forecast_hours=48&temperature_unit=celsius&wind_speed_unit=kmh&precipitation_unit=mm",
@@ -281,47 +383,192 @@ namespace PaperWeatherWidget.Services
                 OpenMeteoDailyFields);
         }
 
-        private static string HttpGetString(string url)
+        public static bool IsApprovedWeatherUri(Uri uri)
         {
-            // Prefer direct connection first (fast on Open-Meteo & wttr.in), fall back to system proxy if direct fails
-            try
-            {
-                return HttpGetCore(url, false);
-            }
-            catch
-            {
-                return HttpGetCore(url, true);
-            }
+            if (uri == null || !uri.IsAbsoluteUri) { return false; }
+            if (!String.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)) { return false; }
+            if (!String.IsNullOrEmpty(uri.UserInfo)) { return false; }
+            if (!uri.IsDefaultPort) { return false; }
+            var host = uri.Host ?? String.Empty;
+            return String.Equals(host, "api.open-meteo.com", StringComparison.OrdinalIgnoreCase)
+                || String.Equals(host, "wttr.in", StringComparison.OrdinalIgnoreCase);
         }
 
-        private static string HttpGetCore(string url, bool useSystemProxy)
+        public static HttpWebRequest CreateWeatherRequest(Uri uri, int timeoutMs)
         {
-            var req = (HttpWebRequest)WebRequest.Create(url);
+            if (!IsApprovedWeatherUri(uri))
+            {
+                throw new InvalidOperationException("Unapproved weather provider URI.");
+            }
+            var req = (HttpWebRequest)WebRequest.Create(uri);
             req.Method = "GET";
-            req.Timeout = RequestTimeoutMs;
-            req.ReadWriteTimeout = RequestTimeoutMs;
+            req.Timeout = timeoutMs;
+            req.ReadWriteTimeout = timeoutMs;
             req.UserAgent = "PaperWeatherWidget/4.2";
             // CRITICAL: Use GZip only — .NET Framework 4.8 DeflateStream fails on Open-Meteo zlib-deflate headers!
             req.AutomaticDecompression = DecompressionMethods.GZip;
+            // Disallow redirects so requests never leave the approved HTTPS origin or downgrade to HTTP.
+            req.AllowAutoRedirect = false;
             req.KeepAlive = false;
-            if (!useSystemProxy)
+            // Honor Windows system proxy settings without silently bypassing them.
+            return req;
+        }
+
+        public static string ReadBoundedUtf8(Stream stream, int maxBytes, int deadlineMs, Func<bool> shouldCancel)
+        {
+            if (stream == null) { throw new InvalidDataException("Empty weather response stream."); }
+            if (maxBytes <= 0) { throw new ArgumentOutOfRangeException("maxBytes"); }
+            if (deadlineMs <= 0) { throw new ArgumentOutOfRangeException("deadlineMs"); }
+
+            var sw = Stopwatch.StartNew();
+            var buffer = new byte[8192];
+            using (var ms = new MemoryStream())
             {
-                req.Proxy = null;
+                int total = 0;
+                while (true)
+                {
+                    if (shouldCancel != null && shouldCancel())
+                    {
+                        throw new OperationCanceledException("Weather request cancelled.");
+                    }
+                    if (sw.ElapsedMilliseconds > deadlineMs)
+                    {
+                        throw new TimeoutException("Weather response exceeded total read deadline.");
+                    }
+
+                    int read = stream.Read(buffer, 0, buffer.Length);
+                    if (read <= 0) { break; }
+
+                    if (sw.ElapsedMilliseconds > deadlineMs)
+                    {
+                        throw new TimeoutException("Weather response exceeded total read deadline.");
+                    }
+
+                    total += read;
+                    if (total > maxBytes)
+                    {
+                        throw new InvalidDataException("Weather response exceeded maximum allowed byte size.");
+                    }
+                    ms.Write(buffer, 0, read);
+                }
+                return Encoding.UTF8.GetString(ms.GetBuffer(), 0, (int)ms.Length);
+            }
+        }
+
+        public static string ExecuteValidatedRequest(HttpWebRequest req, int maxBytes, int deadlineMs, Func<bool> shouldCancel)
+        {
+            if (req == null) { throw new ArgumentNullException("req"); }
+            if (req.AllowAutoRedirect)
+            {
+                throw new InvalidOperationException("Auto-redirect must be disabled on weather requests.");
             }
 
-            using (var resp = (HttpWebResponse)req.GetResponse())
-            using (var stream = resp.GetResponseStream())
-            using (var reader = new StreamReader(stream, Encoding.UTF8))
+            var timedOut = 0;
+            using (var deadlineTimer = new Timer(delegate
             {
-                return reader.ReadToEnd();
+                Interlocked.Exchange(ref timedOut, 1);
+                AbortQuietly(req);
+            }, null, deadlineMs, Timeout.Infinite))
+            {
+                try
+                {
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    {
+                        var status = (int)resp.StatusCode;
+                        if (status >= 300 && status < 400)
+                        {
+                            throw new InvalidOperationException("Weather provider redirect rejected (HTTP " + status.ToString(CultureInfo.InvariantCulture) + ").");
+                        }
+                        if (status < 200 || status >= 300)
+                        {
+                            throw new InvalidOperationException("Weather provider returned HTTP " + status.ToString(CultureInfo.InvariantCulture) + ".");
+                        }
+                        if (resp.ContentLength > maxBytes)
+                        {
+                            throw new InvalidDataException("Weather response Content-Length exceeded maximum allowed size.");
+                        }
+                        using (var stream = resp.GetResponseStream())
+                        {
+                            return ReadBoundedUtf8(stream, maxBytes, deadlineMs, shouldCancel);
+                        }
+                    }
+                }
+                catch (WebException)
+                {
+                    if (Interlocked.CompareExchange(ref timedOut, 0, 0) == 1)
+                    {
+                        throw new TimeoutException("Weather request exceeded total deadline.");
+                    }
+                    if (shouldCancel != null && shouldCancel())
+                    {
+                        throw new OperationCanceledException("Weather request cancelled.");
+                    }
+                    throw;
+                }
             }
+        }
+
+        private string HttpGetString(string url, int generation)
+        {
+            Uri uri;
+            if (!Uri.TryCreate(url, UriKind.Absolute, out uri))
+            {
+                throw new InvalidOperationException("Invalid weather URI.");
+            }
+            var req = CreateWeatherRequest(uri, RequestTimeoutMs);
+            if (generation > 0)
+            {
+                lock (requestLock)
+                {
+                    if (activeRequestGeneration != generation)
+                    {
+                        throw new OperationCanceledException("Weather request superseded.");
+                    }
+                    activeRequest = req;
+                }
+            }
+            try
+            {
+                return ExecuteValidatedRequest(req, MaxResponseBytes, TotalRequestDeadlineMs, delegate
+                {
+                    return generation > 0 && IsGenerationStale(generation);
+                });
+            }
+            finally
+            {
+                if (generation > 0)
+                {
+                    lock (requestLock)
+                    {
+                        if (ReferenceEquals(activeRequest, req))
+                        {
+                            activeRequest = null;
+                        }
+                    }
+                }
+            }
+        }
+
+        private bool IsGenerationStale(int generation)
+        {
+            lock (requestLock)
+            {
+                return activeRequestGeneration != generation;
+            }
+        }
+
+        private static void AbortQuietly(HttpWebRequest req)
+        {
+            if (req == null) { return; }
+            try { req.Abort(); } catch { }
         }
 
         public static RawForecastBundle ParseOpenMeteo(string jsonText, DistrictItem district)
         {
-            if (String.IsNullOrWhiteSpace(jsonText)) { return null; }
+            if (String.IsNullOrWhiteSpace(jsonText) || jsonText.Length > MaxResponseBytes) { return null; }
             var serializer = new JavaScriptSerializer();
-            serializer.MaxJsonLength = 8 * 1024 * 1024;
+            serializer.MaxJsonLength = MaxResponseBytes;
+            serializer.RecursionLimit = 32;
             var root = serializer.DeserializeObject(jsonText) as Dictionary<string, object>;
             if (root == null) { return null; }
 
@@ -350,14 +597,14 @@ namespace PaperWeatherWidget.Services
                     Time = bundle.BaseTimeLocal,
                     WeatherCode = GetInt(current, "weather_code"),
                     IsDay = GetInt(current, "is_day"),
-                    Temp = GetDouble(current, "temperature_2m"),
-                    FeelsLike = GetDouble(current, "apparent_temperature"),
+                    Temp = SanitizeTemperature(GetDouble(current, "temperature_2m")),
+                    FeelsLike = SanitizeTemperature(GetDouble(current, "apparent_temperature")),
                     RainNow = ComputeRainAmount(GetDouble(current, "precipitation"), GetDouble(current, "rain"), GetDouble(current, "showers")),
-                    Humidity = GetDouble(current, "relative_humidity_2m"),
-                    Cloud = GetDouble(current, "cloud_cover"),
-                    Pressure = GetDouble(current, "surface_pressure"),
-                    Wind = GetDouble(current, "wind_speed_10m"),
-                    Gust = GetDouble(current, "wind_gusts_10m")
+                    Humidity = SanitizeNonNegative(GetDouble(current, "relative_humidity_2m"), 100.0),
+                    Cloud = SanitizeNonNegative(GetDouble(current, "cloud_cover"), 100.0),
+                    Pressure = SanitizeNonNegative(GetDouble(current, "surface_pressure"), 1200.0),
+                    Wind = SanitizeNonNegative(GetDouble(current, "wind_speed_10m"), 500.0),
+                    Gust = SanitizeNonNegative(GetDouble(current, "wind_gusts_10m"), 600.0)
                 };
             }
 
@@ -378,7 +625,8 @@ namespace PaperWeatherWidget.Services
                 var winds = GetArray(hourly, "wind_speed_10m");
                 var gusts = GetArray(hourly, "wind_gusts_10m");
 
-                for (var i = 0; i < times.Length; i++)
+                var hourlyCap = Math.Min(times.Length, MaxHourlyItems);
+                for (var i = 0; i < hourlyCap; i++)
                 {
                     DateTime t;
                     var ts = times[i] == null ? String.Empty : Convert.ToString(times[i], CultureInfo.InvariantCulture);
@@ -391,15 +639,15 @@ namespace PaperWeatherWidget.Services
                         Time = t,
                         WeatherCode = ArrInt(codes, i),
                         IsDay = ArrInt(isDays, i),
-                        Temp = ArrDouble(temps, i),
-                        FeelsLike = ArrDouble(feels, i),
+                        Temp = SanitizeTemperature(ArrDouble(temps, i)),
+                        FeelsLike = SanitizeTemperature(ArrDouble(feels, i)),
                         RainNow = ComputeRainAmount(ArrDouble(precips, i), ArrDouble(rains, i), ArrDouble(showers, i)),
                         RainProbability = ArrInt(probs, i),
-                        Humidity = ArrDouble(hums, i),
-                        Cloud = ArrDouble(clouds, i),
-                        Pressure = ArrDouble(pressures, i),
-                        Wind = ArrDouble(winds, i),
-                        Gust = ArrDouble(gusts, i)
+                        Humidity = SanitizeNonNegative(ArrDouble(hums, i), 100.0),
+                        Cloud = SanitizeNonNegative(ArrDouble(clouds, i), 100.0),
+                        Pressure = SanitizeNonNegative(ArrDouble(pressures, i), 1200.0),
+                        Wind = SanitizeNonNegative(ArrDouble(winds, i), 500.0),
+                        Gust = SanitizeNonNegative(ArrDouble(gusts, i), 600.0)
                     });
                 }
             }
@@ -417,7 +665,8 @@ namespace PaperWeatherWidget.Services
                 var wMaxs = GetArray(daily, "wind_speed_10m_max");
                 var gMaxs = GetArray(daily, "wind_gusts_10m_max");
 
-                for (var i = 0; i < dates.Length; i++)
+                var dailyCap = Math.Min(dates.Length, MaxDailyItems);
+                for (var i = 0; i < dailyCap; i++)
                 {
                     DateTime d;
                     var ds = dates[i] == null ? String.Empty : Convert.ToString(dates[i], CultureInfo.InvariantCulture);
@@ -429,14 +678,14 @@ namespace PaperWeatherWidget.Services
                     {
                         Date = d,
                         WeatherCode = ArrInt(codes, i),
-                        TempMax = ArrDouble(maxs, i),
-                        TempMin = ArrDouble(mins, i),
-                        FeelsMax = ArrDouble(fMaxs, i),
-                        FeelsMin = ArrDouble(fMins, i),
-                        PrecipSum = ArrDouble(sums, i),
+                        TempMax = SanitizeTemperature(ArrDouble(maxs, i)),
+                        TempMin = SanitizeTemperature(ArrDouble(mins, i)),
+                        FeelsMax = SanitizeTemperature(ArrDouble(fMaxs, i)),
+                        FeelsMin = SanitizeTemperature(ArrDouble(fMins, i)),
+                        PrecipSum = SanitizeNonNegative(ArrDouble(sums, i), 5000.0),
                         PrecipProbMax = ArrInt(probs, i),
-                        WindMax = ArrDouble(wMaxs, i),
-                        GustMax = ArrDouble(gMaxs, i),
+                        WindMax = SanitizeNonNegative(ArrDouble(wMaxs, i), 500.0),
+                        GustMax = SanitizeNonNegative(ArrDouble(gMaxs, i), 600.0),
                         SlotKey = "Day" + i.ToString(CultureInfo.InvariantCulture)
                     });
                 }
@@ -446,10 +695,12 @@ namespace PaperWeatherWidget.Services
             return bundle;
         }
 
-        private static RawForecastBundle ParseWttr(string jsonText, DistrictItem district)
+        public static RawForecastBundle ParseWttr(string jsonText, DistrictItem district)
         {
-            if (String.IsNullOrWhiteSpace(jsonText)) { return null; }
+            if (String.IsNullOrWhiteSpace(jsonText) || jsonText.Length > MaxResponseBytes) { return null; }
             var serializer = new JavaScriptSerializer();
+            serializer.MaxJsonLength = MaxResponseBytes;
+            serializer.RecursionLimit = 32;
             var root = serializer.DeserializeObject(jsonText) as Dictionary<string, object>;
             if (root == null) { return null; }
 
@@ -475,24 +726,25 @@ namespace PaperWeatherWidget.Services
                 bundle.RawConditionFallback = GetString(descDict, "value");
             }
 
-            var rainNow = GetDouble(cur, "precipMM") ?? 0.0;
+            var rainNow = SanitizeNonNegative(GetDouble(cur, "precipMM"), 2000.0) ?? 0.0;
             bundle.Current = new HourlyForecastItem
             {
                 Time = now,
                 WeatherCode = MapWttrCodeToWmo(GetInt(cur, "weatherCode")),
                 IsDay = (now.Hour >= 6 && now.Hour < 19) ? 1 : 0,
-                Temp = GetDouble(cur, "temp_C"),
-                FeelsLike = GetDouble(cur, "FeelsLikeC"),
+                Temp = SanitizeTemperature(GetDouble(cur, "temp_C")),
+                FeelsLike = SanitizeTemperature(GetDouble(cur, "FeelsLikeC")),
                 RainNow = rainNow,
-                Humidity = GetDouble(cur, "humidity"),
-                Cloud = GetDouble(cur, "cloudcover"),
-                Pressure = GetDouble(cur, "pressure"),
-                Wind = GetDouble(cur, "windspeedKmph"),
-                Gust = GetDouble(cur, "WindGustKmph")
+                Humidity = SanitizeNonNegative(GetDouble(cur, "humidity"), 100.0),
+                Cloud = SanitizeNonNegative(GetDouble(cur, "cloudcover"), 100.0),
+                Pressure = SanitizeNonNegative(GetDouble(cur, "pressure"), 1200.0),
+                Wind = SanitizeNonNegative(GetDouble(cur, "windspeedKmph"), 500.0),
+                Gust = SanitizeNonNegative(GetDouble(cur, "WindGustKmph"), 600.0)
             };
 
             var weatherDays = GetArray(root, "weather");
-            for (var i = 0; i < weatherDays.Length; i++)
+            var dayCap = Math.Min(weatherDays.Length, MaxDailyItems);
+            for (var i = 0; i < dayCap; i++)
             {
                 var dayDict = weatherDays[i] as Dictionary<string, object>;
                 if (dayDict == null) { continue; }
@@ -509,14 +761,15 @@ namespace PaperWeatherWidget.Services
                 int? middayCode = null;
 
                 var hrs = GetArray(dayDict, "hourly");
-                for (var h = 0; h < hrs.Length; h++)
+                var hrCap = Math.Min(hrs.Length, 48);
+                for (var h = 0; h < hrCap; h++)
                 {
                     var hd = hrs[h] as Dictionary<string, object>;
                     if (hd == null) { continue; }
-                    var hrPrecip = GetDouble(hd, "precipMM") ?? 0.0;
+                    var hrPrecip = SanitizeNonNegative(GetDouble(hd, "precipMM"), 2000.0) ?? 0.0;
                     var hrProb = GetInt(hd, "chanceofrain") ?? 0;
-                    var hrWind = GetDouble(hd, "windspeedKmph");
-                    var hrGust = GetDouble(hd, "WindGustKmph");
+                    var hrWind = SanitizeNonNegative(GetDouble(hd, "windspeedKmph"), 500.0);
+                    var hrGust = SanitizeNonNegative(GetDouble(hd, "WindGustKmph"), 600.0);
                     var hrWmo = MapWttrCodeToWmo(GetInt(hd, "weatherCode"));
                     var timeRaw = GetInt(hd, "time") ?? (h * 300);
                     var hrClock = Math.Max(0, Math.Min(23, timeRaw / 100));
@@ -525,7 +778,7 @@ namespace PaperWeatherWidget.Services
                     if (hrProb > maxProb) { maxProb = hrProb; }
                     if (hrWind.HasValue && hrWind.Value > maxWind) { maxWind = hrWind.Value; }
                     if (hrGust.HasValue && hrGust.Value > maxGust) { maxGust = hrGust.Value; }
-                    if (hrClock == 12 || (middayCode == null && h == hrs.Length / 2))
+                    if (hrClock == 12 || (middayCode == null && h == hrCap / 2))
                     {
                         middayCode = hrWmo;
                     }
@@ -535,13 +788,13 @@ namespace PaperWeatherWidget.Services
                         Time = dt.Date.AddHours(hrClock),
                         WeatherCode = hrWmo,
                         IsDay = (hrClock >= 6 && hrClock < 19) ? 1 : 0,
-                        Temp = GetDouble(hd, "tempC"),
-                        FeelsLike = GetDouble(hd, "FeelsLikeC"),
+                        Temp = SanitizeTemperature(GetDouble(hd, "tempC")),
+                        FeelsLike = SanitizeTemperature(GetDouble(hd, "FeelsLikeC")),
                         RainNow = hrPrecip,
                         RainProbability = hrProb,
-                        Humidity = GetDouble(hd, "humidity"),
-                        Cloud = GetDouble(hd, "cloudcover"),
-                        Pressure = GetDouble(hd, "pressure"),
+                        Humidity = SanitizeNonNegative(GetDouble(hd, "humidity"), 100.0),
+                        Cloud = SanitizeNonNegative(GetDouble(hd, "cloudcover"), 100.0),
+                        Pressure = SanitizeNonNegative(GetDouble(hd, "pressure"), 1200.0),
                         Wind = hrWind,
                         Gust = hrGust
                     });
@@ -551,9 +804,9 @@ namespace PaperWeatherWidget.Services
                 {
                     Date = dt,
                     WeatherCode = middayCode ?? bundle.Current.WeatherCode,
-                    TempMax = GetDouble(dayDict, "maxtempC"),
-                    TempMin = GetDouble(dayDict, "mintempC"),
-                    PrecipSum = sumRain,
+                    TempMax = SanitizeTemperature(GetDouble(dayDict, "maxtempC")),
+                    TempMin = SanitizeTemperature(GetDouble(dayDict, "mintempC")),
+                    PrecipSum = SanitizeNonNegative(sumRain, 5000.0),
                     PrecipProbMax = maxProb,
                     WindMax = maxWind > 0 ? (double?)maxWind : null,
                     GustMax = maxGust > 0 ? (double?)maxGust : null,
@@ -879,10 +1132,32 @@ namespace PaperWeatherWidget.Services
             return "unavailable";
         }
 
+        public static double? SanitizeTemperature(double? value)
+        {
+            if (!value.HasValue) { return null; }
+            var v = value.Value;
+            if (Double.IsNaN(v) || Double.IsInfinity(v) || v < -100.0 || v > 100.0)
+            {
+                return null;
+            }
+            return v;
+        }
+
+        private static double? SanitizeNonNegative(double? value, double maxAllowed)
+        {
+            if (!value.HasValue) { return null; }
+            var v = value.Value;
+            if (Double.IsNaN(v) || Double.IsInfinity(v) || v < 0.0 || v > maxAllowed)
+            {
+                return null;
+            }
+            return v;
+        }
+
         private static double ComputeRainAmount(double? precip, double? rain, double? showers)
         {
-            var p = precip ?? 0.0;
-            var rs = (rain ?? 0.0) + (showers ?? 0.0);
+            var p = SanitizeNonNegative(precip, 2000.0) ?? 0.0;
+            var rs = (SanitizeNonNegative(rain, 2000.0) ?? 0.0) + (SanitizeNonNegative(showers, 2000.0) ?? 0.0);
             return Math.Max(p, rs);
         }
 
@@ -930,7 +1205,16 @@ namespace PaperWeatherWidget.Services
         {
             object v;
             if (d == null || !d.TryGetValue(key, out v) || v == null) { return null; }
-            try { return Convert.ToDouble(v, CultureInfo.InvariantCulture); } catch { return null; }
+            try
+            {
+                var parsed = Convert.ToDouble(v, CultureInfo.InvariantCulture);
+                if (Double.IsNaN(parsed) || Double.IsInfinity(parsed)) { return null; }
+                return parsed;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static int? GetInt(Dictionary<string, object> d, string key)
@@ -943,7 +1227,16 @@ namespace PaperWeatherWidget.Services
         private static double? ArrDouble(object[] arr, int i)
         {
             if (arr == null || i < 0 || i >= arr.Length || arr[i] == null) { return null; }
-            try { return Convert.ToDouble(arr[i], CultureInfo.InvariantCulture); } catch { return null; }
+            try
+            {
+                var parsed = Convert.ToDouble(arr[i], CultureInfo.InvariantCulture);
+                if (Double.IsNaN(parsed) || Double.IsInfinity(parsed)) { return null; }
+                return parsed;
+            }
+            catch
+            {
+                return null;
+            }
         }
 
         private static int? ArrInt(object[] arr, int i)
