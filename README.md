@@ -1,8 +1,4 @@
-<p align="center">
-  <img src="docs/screenshots/hero-banner.png" alt="Paper Weather Widget v4.2.0 — Lightweight Native Windows Liquid Glass Weather Widget" width="100%" />
-</p>
-
-<h1 align="center">Paper Weather Widget v4.2.0 / 纸感天气小组件</h1>
+<h1 align="center">Paper Weather Widget v4.2.1 / 纸感天气小组件</h1>
 
 <p align="center">
   <strong>超轻量原生 Windows 10/11 液态玻璃动态天气桌面小组件</strong><br />
@@ -10,7 +6,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/M47E1/paper-weather-widget/releases/latest"><img src="https://img.shields.io/badge/Download-v4.2.0_win--x64_(295_KB)-2563EB?style=for-the-badge" alt="Download v4.2.0" /></a>
+  <a href="https://github.com/M47E1/paper-weather-widget/releases/tag/v4.2.1"><img src="https://img.shields.io/badge/Download-v4.2.1_win--x64_(302.5_KiB)-2563EB?style=for-the-badge" alt="Download v4.2.1 (302.5 KiB)" /></a>
   <img src="https://img.shields.io/badge/Idle_RAM-~13_MB_(-96%25)-10B981?style=for-the-badge" alt="13 MB Idle RAM" />
   <img src="https://img.shields.io/badge/Runtime-Pure_C%23_WPF_(Zero_WebView2)-6366F1?style=for-the-badge" alt="Pure C# WPF" />
   <img src="https://img.shields.io/badge/License-MIT-64748B?style=for-the-badge" alt="MIT License" />
@@ -18,26 +14,26 @@
 
 ---
 
-## Why v4.2.0 Replaces the Legacy Widget / 为什么彻底重构替代旧版？
+## Why v4 Replaces the Legacy Widget / 为什么彻底重构替代旧版？
 
 旧版 v1–v3 依赖双进程架构（WPF 启动器 + 常驻 `powershell.exe` 后台脚本 + 每次启动释放 1.34 MB 未压缩 JSON + 文件轮询 IPC），仅展示静态天气卡片就占用超过 **316 MB 内存**，且设置面板高达 790px 容易撑出屏幕。
 
-**v4.2.0 已彻底重写为单一纯原生 C# WPF 可执行文件（零 PowerShell、零 WebView2 / Electron、零安装、零临时脚本释放）**，在内存骤降 96% 的同时带来 Windows 11 原生抗锯齿圆角 Acrylic 液态毛玻璃与 Apple Weather 级别的动态天气观感：
+**v4 已彻底重写为单一纯原生 C# WPF 可执行文件（零 PowerShell、零 WebView2 / Electron、零安装、零临时脚本释放）**，在内存骤降 96% 的同时带来 Windows 11 原生抗锯齿圆角 Acrylic 液态毛玻璃与 Apple Weather 级别的动态天气观感：
 
-| Metric / 指标 | Legacy v3.0.0（旧版静态） | **v4.2.0（原生 Win11 液态玻璃 + 动态天气）** | Improvement / 提升 |
+| Metric / 指标 | Legacy v3.0.0（旧版静态） | **v4（原生 Win11 液态玻璃 + 动态天气）** | Improvement / 提升 |
 | --- | --- | --- | --- |
 | Background Processes / 进程数 | 2（WPF + `powershell.exe`） | **1**（纯原生单进程） | 彻底消灭后台脚本进程 |
 | Idle Working Set / 待机物理内存 | 316.28 MB | **~13.3 MB** | **下降 95.8%** |
 | Private RAM / 专用提交内存 | 266.39 MB | **~71.9 MB**（`SoftwareOnly`） | **下降 73.0%** |
 | Animated Avg CPU / 动画实时 CPU | —（静态） | **0.55% 晴 / 1.9% 雨 / 0% 收起** | 原生 Win11 合成 + 预烘焙分层渲染 |
-| Single EXE Size / 单文件体积 | 1,625.6 KB | **295.0 KB** | **缩小 81.9%** |
-| Region Catalog (2,875 Districts) | 未压缩 JSON | **GZip TSV**（用完即释放） | 单文件内嵌 |
+| Single EXE Size / 单文件体积 | 1,625.6 KB | **302.5 KiB**（v4.2.1） | 单文件便携运行 |
+| Region Catalog / 地区库（34 省级 / 370 市级 / 2,875 区县级） | 未压缩 JSON | **GZip TSV**（用完即释放） | 单文件内嵌 |
 
 ---
 
 ## Core Features / 核心特点
 
-- **🪶 极致低内存与零依赖便携（~13 MB RAM / 290 KB EXE）**
+- **🪶 极致低内存与零依赖便携（~13 MB RAM / 302.5 KiB EXE）**
   - 不打包浏览器内核（无 Electron / 无 WebView2），不依赖外部 .NET SDK 或安装器，单文件双击即用。
   - 采用 `RenderMode.SoftwareOnly` 避开 ~110 MB DirectX 9 显存池；静态冷凝水雾、静止水滴、雨云均在切换场景时**一次性预烘焙**，关闭设置即卸载 2,875 区县内存库并自动整理工作集。
 - **🧊 真·高通透 Liquid Glass 液态毛玻璃**
@@ -77,7 +73,7 @@
 
 ## Download & Run / 下载与使用
 
-1. 前往 [GitHub Releases](https://github.com/M47E1/paper-weather-widget/releases/latest) 下载 `PaperWeatherWidget-v4.2.0-win-x64.exe`（仅 295 KB）。
+1. 从 [GitHub Release v4.2.1](https://github.com/M47E1/paper-weather-widget/releases/tag/v4.2.1) 下载 [Windows x64 单文件 EXE](https://github.com/M47E1/paper-weather-widget/releases/download/v4.2.1/PaperWeatherWidget-v4.2.1-win-x64.exe)（302.5 KiB / 309,760 字节；同页提供 SHA256 校验文件）。
 2. 直接双击运行，无需安装或管理员权限（支持无缝读取旧版 v3/v4.0 已保存的地区和偏好）。
 3. **快捷键与交互提示**：
    - 点击左上角**地区胶囊** → 搜索并切换全国任意区县
@@ -96,7 +92,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\test.ps1
 ```
 
-输出产物：`dist\PaperWeatherWidget-v4.2.0-win-x64.exe` 与 `dist\SHA256SUMS.txt`。
+输出产物：`dist\PaperWeatherWidget-v4.2.1-win-x64.exe` 与 `dist\SHA256SUMS.txt`。
 
 ---
 
