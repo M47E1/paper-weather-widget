@@ -122,7 +122,8 @@ using System.Reflection;
         '/target:winexe',
         '/platform:x64',
         "/out:$stagedExePath",
-        "/resource:$catalogGz,PaperWeatherWidget.Resources.ChinaRegions.tsv.gz"
+        "/resource:$catalogGz,PaperWeatherWidget.Resources.ChinaRegions.tsv.gz",
+        "/resource:$(Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md'),PaperWeatherWidget.Resources.ThirdPartyNotices.md"
     )
     if ($EnableRenderShots) {
         $compilerArgs += '/define:ENABLE_RENDER_SHOTS'

@@ -314,7 +314,7 @@ namespace PaperWeatherWidget.Services
                 {
                     lock (cacheLock) { cachedBundle = bundle; }
                     var snap = ProjectBundle(bundle, district, slotKey, false);
-                    SaveDiskSnapshot(snap, district);
+                    if (generation > 0) { SaveDiskSnapshot(snap, district); }
                     return new WeatherFetchResult { Success = true, Snapshot = snap };
                 }
             }
@@ -346,7 +346,7 @@ namespace PaperWeatherWidget.Services
                 {
                     lock (cacheLock) { cachedBundle = bundle; }
                     var snap = ProjectBundle(bundle, district, slotKey, false);
-                    SaveDiskSnapshot(snap, district);
+                    if (generation > 0) { SaveDiskSnapshot(snap, district); }
                     return new WeatherFetchResult { Success = true, Snapshot = snap };
                 }
             }

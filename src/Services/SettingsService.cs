@@ -19,6 +19,11 @@ namespace PaperWeatherWidget.Services
 
         private readonly JavaScriptSerializer serializer = CreateSafeSerializer();
 
+        private static string CatalogCacheVersion
+        {
+            get { return typeof(RegionCatalogService).Assembly.GetName().Version.ToString(); }
+        }
+
         private static JavaScriptSerializer CreateSafeSerializer()
         {
             var s = new JavaScriptSerializer();
@@ -156,7 +161,8 @@ namespace PaperWeatherWidget.Services
                         if (!String.IsNullOrWhiteSpace(dKey)) { settings.DistrictKey = dKey; }
 
                         var cachedKey = GetString(dict, "CachedLocationKey");
-                        if (String.Equals(cachedKey, settings.LocationKey, StringComparison.OrdinalIgnoreCase))
+                        if (String.Equals(cachedKey, settings.LocationKey, StringComparison.OrdinalIgnoreCase)
+                            && String.Equals(GetString(dict, "CachedCatalogVersion"), CatalogCacheVersion, StringComparison.Ordinal))
                         {
                             settings.CachedProvinceZh = GetString(dict, "CachedProvinceZh");
                             settings.CachedProvinceEn = GetString(dict, "CachedProvinceEn");
@@ -166,8 +172,8 @@ namespace PaperWeatherWidget.Services
                             settings.CachedDistrictEn = GetString(dict, "CachedDistrictEn");
                             var lat = GetDouble(dict, "CachedLat");
                             var lon = GetDouble(dict, "CachedLon");
-                            if (lat.HasValue && lat.Value >= -90.0 && lat.Value <= 90.0
-                                && lon.HasValue && lon.Value >= -180.0 && lon.Value <= 180.0)
+                            if (lat.HasValue && lat.Value >= 3.0 && lat.Value <= 54.5
+                                && lon.HasValue && lon.Value >= 73.0 && lon.Value <= 136.0)
                             {
                                 settings.CachedLat = lat;
                                 settings.CachedLon = lon;
@@ -238,6 +244,7 @@ namespace PaperWeatherWidget.Services
                 dict["CityKey"] = settings.CityKey;
                 dict["DistrictKey"] = settings.DistrictKey;
                 dict["CachedLocationKey"] = settings.LocationKey;
+                dict["CachedCatalogVersion"] = CatalogCacheVersion;
                 dict["CachedProvinceZh"] = settings.CachedProvinceZh ?? String.Empty;
                 dict["CachedProvinceEn"] = settings.CachedProvinceEn ?? String.Empty;
                 dict["CachedCityZh"] = settings.CachedCityZh ?? String.Empty;

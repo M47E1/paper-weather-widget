@@ -60,13 +60,56 @@ try {
     if ($pCount -ne $srcCatalog.provinceCount -or $cCount -ne $srcCatalog.cityCount -or $dCount -ne $srcCatalog.districtCount) {
         throw "Embedded catalog does not match tracked ChinaRegionCatalog.json counts"
     }
+    function Assert-RegionRecord($embedded, $source) {
+        if ($embedded.Key -cne $source.key -or $embedded.Zh -cne $source.zh -or $embedded.En -cne $source.en -or
+            [Math]::Abs($embedded.Lat - $source.lat) -gt 0.00000001 -or [Math]::Abs($embedded.Lon - $source.lon) -gt 0.00000001) {
+            throw "Embedded region differs from source: $($source.key)"
+        }
+        if ($embedded.Key -notmatch '^[0-9]{6}$' -or $embedded.En -notmatch '^[ -~]+$' -or
+            -not ($embedded.Lat -ge 3.0 -and $embedded.Lat -le 54.5 -and $embedded.Lon -ge 73.0 -and $embedded.Lon -le 136.0)) {
+            throw "Invalid key, English label or coordinate: $($source.key)"
+        }
+    }
+    for ($i = 0; $i -lt $pCount; $i++) {
+        $p = $provinces[$i]; $sp = $srcCatalog.provinces[$i]
+        Assert-RegionRecord $p $sp
+        if ($p.Cities.Count -ne $sp.cities.Count) { throw "City count differs for $($p.Key)" }
+        for ($j = 0; $j -lt $p.Cities.Count; $j++) {
+            $c = $p.Cities[$j]; $sc = $sp.cities[$j]
+            Assert-RegionRecord $c $sc
+            if ($c.Districts.Count -ne $sc.districts.Count) { throw "District count differs for $($c.Key)" }
+            for ($k = 0; $k -lt $c.Districts.Count; $k++) {
+                Assert-RegionRecord $c.Districts[$k] $sc.districts[$k]
+            }
+        }
+    }
+    if (-not ($asm.GetManifestResourceNames() -contains 'PaperWeatherWidget.Resources.ThirdPartyNotices.md')) {
+        throw "Third-party data notices missing from the single-file EXE"
+    }
     Write-Host "[PASS] Embedded region catalog matches tracked source: $pCount provinces, $cCount cities, $dCount districts"
+
+    foreach ($expected in @(
+        @{Keys = @('440000','440300','440309'); Zh = '龙华区'; Lat = 22.65738333; Lon = 114.01624167},
+        @{Keys = @('440000','440600','440606'); Zh = '顺德区'; Lat = 22.7957; Lon = 113.28492},
+        @{Keys = @('310000','310000','310106'); Zh = '静安区'; Lat = 31.2295; Lon = 121.4427}
+    )) {
+        $d = $cat.FindDistrict($expected.Keys[0], $expected.Keys[1], $expected.Keys[2])
+        if ($null -eq $d -or $d.ProvinceKey -ne $expected.Keys[0] -or $d.CityKey -ne $expected.Keys[1] -or $d.Key -ne $expected.Keys[2] -or
+            $d.Zh -cne $expected.Zh -or [Math]::Abs($d.Lat - $expected.Lat) -gt 0.00000001 -or
+            [Math]::Abs($d.Lon - $expected.Lon) -gt 0.00000001) { throw "Saved location failed to resolve: $($expected.Keys -join '/')" }
+    }
 
     $zhHits = $cat.Search('顺德', 5)
     if ($zhHits.Count -eq 0 -or $zhHits[0].Key -ne '440606') { throw "Chinese search for 顺德 failed" }
-    $enHits = $cat.Search('longhua', 5)
-    if ($enHits.Count -eq 0) { throw "English/pinyin search for longhua failed" }
-    Write-Host "[PASS] Instant region search (ZH + EN/Pinyin): 顺德 -> $($zhHits[0].Zh), longhua -> $($enHits[0].Zh)"
+    foreach ($search in @(
+        @{Term = 'longhua'; Key = '440309'},
+        @{Term = 'shunde'; Key = '440606'},
+        @{Term = 'jingan'; Key = '310106'}
+    )) {
+        $hits = $cat.Search($search.Term, 5)
+        if ($search.Key -notin $hits.Key) { throw "English/pinyin search for $($search.Term) failed to find $($search.Key)" }
+    }
+    Write-Host "[PASS] Searches return the intended districts for 顺德, longhua, shunde and jingan"
 
     $cat.UnloadCatalog()
     if ($cat.IsLoaded) { throw "Catalog did not unload cleanly" }
@@ -307,7 +350,7 @@ try {
     # Verify release EXE ignores --render-shots and writes 0 PNG files
     $renderProbeDir = Join-Path $testDistDir 'render-probe'
     New-Item -ItemType Directory -Path $renderProbeDir -Force | Out-Null
-    $rp = Start-Process -FilePath $exePath -ArgumentList '--no-topmost','--no-tray','--render-shots',$renderProbeDir,'--hold-open-ms','1500' -PassThru
+    $rp = Start-Process -FilePath $exePath -ArgumentList '--fixture','--no-tray','--render-shots',$renderProbeDir,'--hold-open-ms','1500' -PassThru -WindowStyle Hidden
     $rp.WaitForExit(5000) | Out-Null
     if (-not $rp.HasExited) { Stop-Process -Id $rp.Id -Force -ErrorAction SilentlyContinue }
     if ((Get-ChildItem -LiteralPath $renderProbeDir -Filter '*.png').Count -ne 0) {
@@ -320,11 +363,11 @@ try {
     if ($liveRes.Success) {
         Write-Host "[PASS] Live weather fetch succeeded: $($shunde.Zh) $($liveRes.Snapshot.Temperature)°C via $($liveRes.Snapshot.Source)"
     } else {
-        Write-Host "[WARN] Live weather fetch failed (offline or proxy unreachable?): $($liveRes.ErrorMessage)"
+        throw "Live weather fetch failed: $($liveRes.ErrorMessage)"
     }
 
     Write-Host "`n=== 5. Live Process & Memory Footprint Benchmark ==="
-    $proc = Start-Process -FilePath $exePath -ArgumentList '--no-topmost','--no-tray','--hold-open-ms','7000' -PassThru
+    $proc = Start-Process -FilePath $exePath -ArgumentList '--fixture','--no-tray','--hold-open-ms','7000' -PassThru -WindowStyle Hidden
     Start-Sleep -Seconds 5
     $children = @(Get-CimInstance Win32_Process | Where-Object { $_.ParentProcessId -eq $proc.Id })
     $p = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue

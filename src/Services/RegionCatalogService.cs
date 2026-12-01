@@ -10,7 +10,7 @@ using PaperWeatherWidget.Models;
 namespace PaperWeatherWidget.Services
 {
     /// <summary>
-    /// Lazy-loaded, GZip-compressed China administrative region catalog (34 provinces, 370 cities, 2875 districts).
+    /// Lazy-loaded Wikidata and GeoNames region catalog (see THIRD_PARTY_NOTICES.md).
     /// Zero memory footprint until the user opens the location picker or resolves an uncached key.
     /// </summary>
     public sealed class RegionCatalogService
@@ -146,7 +146,7 @@ namespace PaperWeatherWidget.Services
             if (flatDistricts == null) { return results; }
 
             var q = query.Trim();
-            var qNoSpace = q.Replace(" ", String.Empty);
+            var qNoSpace = CompactSearchText(q);
             var exactDistrictList = new List<DistrictItem>();
             var exactOtherList = new List<DistrictItem>();
             var prefixList = new List<DistrictItem>();
@@ -155,10 +155,10 @@ namespace PaperWeatherWidget.Services
             for (var i = 0; i < flatDistricts.Count; i++)
             {
                 var d = flatDistricts[i];
-                var dEnCompact = (d.En ?? String.Empty).Replace(" ", String.Empty);
-                var dEnStem = LocalizationService.FormatEnglishRegionName(d.En, d.Key).Replace(" ", String.Empty);
-                var cEnCompact = (d.CityEn ?? String.Empty).Replace(" ", String.Empty);
-                var pEnCompact = (d.ProvinceEn ?? String.Empty).Replace(" ", String.Empty);
+                var dEnCompact = CompactSearchText(d.En);
+                var dEnStem = CompactSearchText(LocalizationService.FormatEnglishRegionName(d.En, d.Key));
+                var cEnCompact = CompactSearchText(d.CityEn);
+                var pEnCompact = CompactSearchText(d.ProvinceEn);
 
                 if (String.Equals(d.Zh, q, StringComparison.OrdinalIgnoreCase)
                     || String.Equals(d.CityZh, q, StringComparison.OrdinalIgnoreCase)
@@ -201,6 +201,11 @@ namespace PaperWeatherWidget.Services
             AppendUpTo(results, prefixList, maxResults);
             AppendUpTo(results, containsList, maxResults);
             return results;
+        }
+
+        private static string CompactSearchText(string value)
+        {
+            return (value ?? String.Empty).Replace(" ", String.Empty).Replace("'", String.Empty).Replace("\u2019", String.Empty);
         }
 
         private static void AppendUpTo(List<DistrictItem> target, List<DistrictItem> source, int limit)
@@ -352,15 +357,15 @@ namespace PaperWeatherWidget.Services
             {
                 ProvinceKey = "440000",
                 ProvinceZh = "广东省",
-                ProvinceEn = "Guang Dong Sheng",
+                ProvinceEn = "Guangdong",
                 CityKey = "440300",
                 CityZh = "深圳市",
-                CityEn = "Shen Zhen Shi",
+                CityEn = "Shenzhen",
                 Key = "440309",
                 Zh = "龙华区",
-                En = "Long Hua Qu",
-                Lat = 22.695679,
-                Lon = 114.044346
+                En = "Longhua District",
+                Lat = 22.65738333,
+                Lon = 114.01624167
             };
         }
     }

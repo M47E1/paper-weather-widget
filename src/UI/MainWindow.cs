@@ -24,6 +24,10 @@ namespace PaperWeatherWidget.UI
         public string OverrideScene { get; set; }
         public string RenderShotsDir { get; set; }
         public int HoldOpenMs { get; set; }
+        public bool Offscreen
+        {
+            get { return (FixtureMode && HoldOpenMs > 0) || !String.IsNullOrWhiteSpace(RenderShotsDir); }
+        }
 
         public static LaunchOptions Parse(string[] args)
         {
@@ -169,7 +173,7 @@ namespace PaperWeatherWidget.UI
             catalogService = new RegionCatalogService();
             weatherService = new WeatherService();
             sceneController = new WeatherSceneController();
-            useNativeWin11Acrylic = GlassWindowHelper.IsWindows11NativeAcrylicSupported() && String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir);
+            useNativeWin11Acrylic = !launchOptions.Offscreen && GlassWindowHelper.IsWindows11NativeAcrylicSupported();
 
             settings = settingsService.Load();
             if (!String.IsNullOrWhiteSpace(launchOptions.OverrideTheme))
@@ -190,9 +194,9 @@ namespace PaperWeatherWidget.UI
             }
 
             currentDistrict = catalogService.ResolveFromSettings(settings);
-            if (catalogService.IsLoaded && String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir))
+            if (catalogService.IsLoaded)
             {
-                settingsService.SaveSettings(settings);
+                if (!launchOptions.Offscreen) { settingsService.SaveSettings(settings); }
                 catalogService.UnloadCatalog();
             }
 
@@ -235,10 +239,10 @@ namespace PaperWeatherWidget.UI
             ShowInTaskbar = false;
             UseLayoutRounding = true;
             SnapsToDevicePixels = true;
-            Topmost = settings.Topmost;
+            Topmost = !launchOptions.Offscreen && settings.Topmost;
             WindowStartupLocation = WindowStartupLocation.Manual;
 
-            if (!String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir))
+            if (launchOptions.Offscreen)
             {
                 Left = -10000;
                 Top = -10000;
@@ -248,7 +252,7 @@ namespace PaperWeatherWidget.UI
 
         private void OnSourceInitialized(object sender, EventArgs e)
         {
-            if (String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir))
+            if (!launchOptions.Offscreen)
             {
                 glassBackdropActive = GlassWindowHelper.ApplyBackdrop(this, theme.IsDark, useNativeWin11Acrylic);
                 UpdateCardAtmosphere(true);
@@ -265,13 +269,13 @@ namespace PaperWeatherWidget.UI
             }
 #endif
 
-            if (!launchOptions.DisableTray)
+            if (!launchOptions.Offscreen && !launchOptions.DisableTray)
             {
                 InitTray();
             }
 
             UpdateAnimationPlayback();
-            StartAutoRefreshTimer();
+            if (!launchOptions.Offscreen) { StartAutoRefreshTimer(); }
             TriggerWeatherRefresh(true);
 
             if (launchOptions.HoldOpenMs > 0)
@@ -992,7 +996,7 @@ namespace PaperWeatherWidget.UI
             settingsService.SaveSettings(settings);
             theme = ThemePalette.Create(ThemePalette.ResolveIsDark(settings.ThemeMode));
 
-            if (String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir))
+            if (!launchOptions.Offscreen)
             {
                 glassBackdropActive = GlassWindowHelper.ApplyBackdrop(this, theme.IsDark, useNativeWin11Acrylic);
             }
@@ -1137,7 +1141,7 @@ namespace PaperWeatherWidget.UI
 
         private void UpdateAnimationPlayback()
         {
-            var shouldAnimate = settings.DrawerExpanded && !settingsOpen && IsVisible && String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir);
+            var shouldAnimate = settings.DrawerExpanded && !settingsOpen && IsVisible && !launchOptions.Offscreen;
             sceneController.SetRunning(shouldAnimate);
         }
 
@@ -1666,7 +1670,7 @@ namespace PaperWeatherWidget.UI
             Width = targetWidth;
             Height = Math.Min(targetHeight, Math.Max(CollapsedHeight, workArea.Height - 24));
 
-            if (!String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir))
+            if (launchOptions.Offscreen)
             {
                 Left = -10000;
                 Top = -10000;
@@ -1724,7 +1728,7 @@ namespace PaperWeatherWidget.UI
 
         private void SaveCurrentPlacement()
         {
-            if (!String.IsNullOrWhiteSpace(launchOptions.RenderShotsDir)) { return; }
+            if (launchOptions.Offscreen) { return; }
             if (Double.IsNaN(Left) || Double.IsNaN(Top)) { return; }
             settings.WindowLeft = Left;
             settings.WindowTop = Top;

@@ -31,7 +31,7 @@
 | Private RAM / 专用提交内存 | 266.39 MB | **~71.9 MB**（`SoftwareOnly`） | **下降 73.0%** |
 | Animated Avg CPU / 动画实时 CPU | —（静态） | **0.55% 晴 / 1.9% 雨 / 0% 收起** | 原生 Win11 合成 + 预烘焙分层渲染 |
 | Single EXE Size / 单文件体积 | 1,625.6 KB | **295.0 KB** | **缩小 81.9%** |
-| Region Catalog (2,875 Districts) | 1,342.6 KB JSON | **72.7 KB GZip TSV**（用完即释放） | **缩小 94.6%** |
+| Region Catalog (2,875 Districts) | 未压缩 JSON | **GZip TSV**（用完即释放） | 单文件内嵌 |
 
 ---
 
@@ -111,7 +111,7 @@ src/
 │   └── WeatherModels.cs        # 实时天气、逐小时/14天预报与同步状态模型
 ├── Services/
 │   ├── LocalizationService.cs  # 中英双语词典、WMO 天气码与英文地名规范化
-│   ├── RegionCatalogService.cs # 72.7 KB GZip 惰性加载 + 中英拼音毫秒检索 + 自动卸载
+│   ├── RegionCatalogService.cs # 内嵌开源地区库，按需解压并支持中英拼音检索
 │   ├── SettingsService.cs      # 原子 JSON 持久化 + 开机自启注册表管理
 │   ├── TrayService.cs          # 原生 Windows NotifyIcon 系统托盘
 │   └── WeatherService.cs       # 纯 C# 异步客户端（Open-Meteo + wttr.in + 遵循系统代理/禁跳转/限流防炸弹 + 离线缓存）
@@ -129,4 +129,4 @@ src/
 
 - 天气数据通过 HTTPS 访问 [Open-Meteo](https://open-meteo.com/)（`api.open-meteo.com`，主源）与 [wttr.in](https://wttr.in/)（`wttr.in`，备用源），默认遵循 Windows 系统代理策略（不会在配置代理时静默改走直连，代理不可用时降级展示本地缓存或离线提示），禁用自动重定向，仅发送当前所选区县的经纬度坐标，无需注册或 API Key。
 - 个人配置与离线缓存仅保存在本机当前用户的 `%LOCALAPPDATA%\PaperWeatherWidget\`，不会上传或提交至代码仓库。
-- 项目源码基于 [MIT License](LICENSE) 开源；`data/ChinaRegionCatalog.json` 来源于阿里云 DataV `areas_v3` 行政区划中心坐标，公开发布或再分发前请留意该第三方数据的使用许可。
+- 项目源码基于 [MIT License](LICENSE) 开源。内嵌地区库来自 Wikidata（CC0 1.0）和 GeoNames（CC BY 4.0）；旧设置继续使用同一套地区键。来源、授权和数据处理方式见 [第三方数据声明](THIRD_PARTY_NOTICES.md)。
